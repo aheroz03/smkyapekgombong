@@ -16,6 +16,8 @@ import {
   VolumeX,
   Zap,
   Camera,
+  RefreshCw,
+  Users,
 } from 'lucide-react';
 import {
   AutoFaceDetector,
@@ -33,9 +35,12 @@ import {
   AttendanceStatus,
   MonthlyAttendanceRecap,
   StudentRosterItem,
+  ATTENDANCE_STORAGE_KEY,
+  ROSTER_STORAGE_KEY,
   loadAllAttendanceRecords,
   saveAllAttendanceRecords,
   loadStudentRoster,
+  getJakartaNow,
   computeMonthlyRecaps,
   formatMonthLabel,
   formatShortMonthLabel,
@@ -83,19 +88,15 @@ interface AutoCroppedEntry {
   backendPhotoUrl?: string | null;
 }
 
-function getTodayDateString(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-function getNowTimeString(): string {
-  const now = new Date();
-  return [now.getHours(), now.getMinutes(), now.getSeconds()]
-    .map((n) => String(n).padStart(2, '0'))
-    .join(':');
+function getWibDateAndTime(): { date: string; month: string; time: string } {
+  const wib = getJakartaNow();
+  const timeMatch = /^(\d{2}:\d{2}:\d{2})/.exec(wib.displayTime);
+  const time = timeMatch ? timeMatch[1] : `${wib.timeHHMM}:00`;
+  return {
+    date: wib.date,
+    month: wib.date.slice(0, 7),
+    time,
+  };
 }
 
 function captureFullFrameFromVideo(
@@ -138,53 +139,125 @@ interface AICameraAttendancePanelProps {
   classNameLabel?: string;
   nisn?: string;
   onStatsChange?: (stats: { monthLabel: string; attendancePercentage: number }) => void;
+  onActiveStudentChange?: (student: StudentRosterItem) => void;
 }
 
 export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = ({
   studentId = 'std-001',
-  studentName = 'Ahmad Fauzi Alamsyah',
-  classNameLabel = 'XI TKJ 1',
-  nisn = '0072819283',
   onStatsChange,
+  onActiveStudentChange,
 }) => {
   const [allRecords, setAllRecords] = useState<AttendanceRecord[]>(() => loadAllAttendanceRecords());
   const [roster, setRoster] = useState<StudentRosterItem[]>(() => loadStudentRoster());
 
-  const enrolledCandidates = useMemo<EnrolledCandidate[]>(() => {
-    return roster
-      .filter((s) => s.status === 'Aktif' && typeof s.facePhotoUrl === 'string' && s.facePhotoUrl.trim().length > 0)
+  // Filter database sesuai sia_students (class_name) & tampilan rekap (Semua Siswa / per siswa)
+  const [classFilter, setClassFilter] = useState<string>('ALL');
+  const [recapStudentFilter, setRecapStudentFilter] = useState<string>('ALL');
+  const [leaveStudentId, setLeaveStudentId] = useState<string>(studentId);
+  const [lastSyncedLabel, setLastSyncedLabel] = useState<string>(() => `${getJakartaNow().timeHHMM} WIB`);
+
+  const activeRoster = useMemo(
+    () =>
+      roster
+        .filter((s) => s.status === 'Aktif')
+        .sort((a, b) => a.className.localeCompare(b.className) || a.fullName.localeCompare(b.fullName)),
+    [roster]
+  );
+
+  const studentById = useMemo(
+    () => new Map<string, StudentRosterItem>(roster.map((s) => [s.id, s])),
+    [roster]
+  );
+
+  const classOptions = useMemo(() => {
+    const classes = new Set<string>();
+    activeRoster.forEach((s) => {
+      if (s.className) classes.add(s.className);
+    });
+    return Array.from(classes).sort((a, b) => a.localeCompare(b));
+  }, [activeRoster]);
+
+  // Pastikan filter kelas tetap valid bila database diubah di Backend Admin
+  useEffect(() => {
+    if (classFilter !== 'ALL' && !classOptions.includes(classFilter)) {
+      setClassFilter('ALL');
+    }
+  }, [classFilter, classOptions]);
+
+  // Pastikan leaveStudentId selalu menunjuk ke siswa aktif di database
+  useEffect(() => {
+    if (activeRoster.length === 0) return;
+    if (!activeRoster.some((s) => s.id === leaveStudentId)) {
+      const preferred = activeRoster.find((s) => s.id === studentId) ?? activeRoster[0];
+      setLeaveStudentId(preferred.id);
+    }
+  }, [activeRoster, leaveStudentId, studentId]);
+
+  const classScopedActiveRoster = useMemo(
+    () =>
+      classFilter === 'ALL'
+        ? activeRoster
+        : activeRoster.filter((s) => s.className === classFilter),
+    [activeRoster, classFilter]
+  );
+
+  // Pastikan filter siswa rekap tetap valid saat filter kelas atau database berubah
+  useEffect(() => {
+    if (recapStudentFilter !== 'ALL') {
+      const stillInScope = classScopedActiveRoster.some((s) => s.id === recapStudentFilter);
+      if (!stillInScope) setRecapStudentFilter('ALL');
+    }
+  }, [classScopedActiveRoster, recapStudentFilter]);
+
+  const allEnrolledInScope = useMemo<EnrolledCandidate[]>(() => {
+    return classScopedActiveRoster
+      .filter((s) => typeof s.facePhotoUrl === 'string' && s.facePhotoUrl.trim().length > 0)
       .map((s) => ({
         id: s.id,
         nis: s.nis,
         fullName: s.fullName,
         className: s.className,
         photoDataUrl: s.facePhotoUrl!,
-      }))
-      .slice(0, 12);
-  }, [roster]);
+      }));
+  }, [classScopedActiveRoster]);
 
-  const totalEnrolledCount = useMemo(
-    () => roster.filter((s) => s.status === 'Aktif' && Boolean(s.facePhotoUrl)).length,
-    [roster]
+  // Maksimal 12 foto kandidat per request AI server — filter kelas mempersempit cakupan agar akurat
+  const enrolledCandidates = useMemo<EnrolledCandidate[]>(
+    () => allEnrolledInScope.slice(0, 12),
+    [allEnrolledInScope]
   );
 
-  const studentRecords = useMemo(
-    () => allRecords.filter((r) => r.studentId === studentId),
-    [allRecords, studentId]
+  const totalEnrolledCount = allEnrolledInScope.length;
+  const totalEnrolledGlobal = useMemo(
+    () =>
+      activeRoster.filter((s) => typeof s.facePhotoUrl === 'string' && s.facePhotoUrl.trim().length > 0)
+        .length,
+    [activeRoster]
   );
 
-  const monthlyRecaps = useMemo(() => computeMonthlyRecaps(studentRecords), [studentRecords]);
+  const scopedRecords = useMemo(() => {
+    return allRecords.filter((r) => {
+      const st = studentById.get(r.studentId);
+      if (classFilter !== 'ALL') {
+        if (!st || st.className !== classFilter) return false;
+      }
+      if (recapStudentFilter !== 'ALL') {
+        return r.studentId === recapStudentFilter;
+      }
+      return true;
+    });
+  }, [allRecords, studentById, classFilter, recapStudentFilter]);
+
+  const monthlyRecaps = useMemo(() => computeMonthlyRecaps(scopedRecords), [scopedRecords]);
 
   const [selectedMonth, setSelectedMonth] = useState<string>(() => {
-    const initial = computeMonthlyRecaps(
-      loadAllAttendanceRecords().filter((r) => r.studentId === studentId)
-    );
-    const currentYm = getTodayDateString().slice(0, 7);
+    const initial = computeMonthlyRecaps(loadAllAttendanceRecords());
+    const currentYm = getWibDateAndTime().month;
     if (initial.some((r) => r.periodMonth === currentYm)) return currentYm;
     return initial[0]?.periodMonth ?? currentYm;
   });
 
-  // Kamera Video Live Multi-Wajah & Auto Crop 1 Detik Tanpa Delay
+  // Kamera Video Live Multi-Wajah & Frame Penuh 1 Detik Tanpa Crop
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -201,6 +274,8 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
   const [recentCrops, setRecentCrops] = useState<AutoCroppedEntry[]>([]);
 
   const enrolledCandidatesRef = useRef<EnrolledCandidate[]>(enrolledCandidates);
+  const studentByIdRef = useRef<Map<string, StudentRosterItem>>(studentById);
+  const onActiveStudentChangeRef = useRef<((student: StudentRosterItem) => void) | undefined>(onActiveStudentChange);
   const matchingInFlightRef = useRef<Set<number>>(new Set());
   const soundEnabledRef = useRef<boolean>(soundEnabled);
   const [aiServerReady, setAiServerReady] = useState<boolean | null>(null);
@@ -212,18 +287,109 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
   // Status UI umum
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const todayRecord = useMemo(
+  const todayWib = getWibDateAndTime().date;
+
+  const todayScopedRecords = useMemo(
     () =>
-      studentRecords.find((r) => r.attendanceDate === getTodayDateString()) ?? null,
-    [studentRecords]
+      allRecords.filter((r) => {
+        if (r.attendanceDate !== todayWib) return false;
+        const st = studentById.get(r.studentId);
+        if (classFilter !== 'ALL' && (!st || st.className !== classFilter)) return false;
+        return true;
+      }),
+    [allRecords, studentById, classFilter, todayWib]
   );
+
+  const todayPresentCount = useMemo(
+    () =>
+      todayScopedRecords.filter((r) => r.status === 'Hadir' || r.status === 'Terlambat').length,
+    [todayScopedRecords]
+  );
+
+  const todayAiCaptures = useMemo<AutoCroppedEntry[]>(() => {
+    return todayScopedRecords
+      .filter((r) => Boolean(r.snapshotDataUrl))
+      .map((r) => {
+        const st = studentById.get(r.studentId);
+        return {
+          id: r.id,
+          studentId: r.studentId,
+          studentName: st?.fullName || r.studentId,
+          className: st?.className || '-',
+          attendanceDate: r.attendanceDate,
+          timeWib: r.checkInTime || '00:00:00',
+          status: r.status,
+          confidence: r.aiConfidence ?? 95,
+          croppedFaceUrl: r.snapshotDataUrl!,
+          backendPhotoUrl: st?.facePhotoUrl || null,
+        };
+      });
+  }, [todayScopedRecords, studentById]);
+
+  const galleryEntries = useMemo<AutoCroppedEntry[]>(() => {
+    if (recentCrops.length === 0) return todayAiCaptures;
+    const seen = new Set(recentCrops.map((e) => `${e.studentId}-${e.attendanceDate}`));
+    const merged = [...recentCrops];
+    for (const item of todayAiCaptures) {
+      if (!seen.has(`${item.studentId}-${item.attendanceDate}`)) {
+        merged.push(item);
+      }
+    }
+    return merged.slice(0, 12);
+  }, [recentCrops, todayAiCaptures]);
+
+  const persistRecords = (next: AttendanceRecord[]) => {
+    allRecordsRef.current = next;
+    saveAllAttendanceRecords(next);
+    setAllRecords(next);
+  };
+
+  const syncFromDatabase = (showToast = false) => {
+    const freshRoster = loadStudentRoster();
+    const freshRecords = loadAllAttendanceRecords();
+    setRoster(freshRoster);
+    allRecordsRef.current = freshRecords;
+    setAllRecords(freshRecords);
+    setLastSyncedLabel(`${getJakartaNow().timeHHMM} WIB`);
+    // Reset retry cooldown supaya track langsung dievaluasi ulang terhadap data terbaru
+    tracksRef.current.forEach((t) => {
+      if (t.matchStatus === 'unmatched') {
+        t.matchStatus = 'scanning';
+        t.retryAfter = 0;
+      }
+    });
+    if (showToast) {
+      const enrolledTotal = freshRoster.filter(
+        (s) => s.status === 'Aktif' && Boolean(s.facePhotoUrl)
+      ).length;
+      setNotice({
+        type: 'success',
+        text: `Sinkronisasi database selesai: ${freshRoster.filter((s) => s.status === 'Aktif').length} siswa aktif, ${enrolledTotal} foto wajah terdaftar, ${freshRecords.length} riwayat presensi.`,
+      });
+    }
+  };
 
   useEffect(() => {
     allRecordsRef.current = allRecords;
   }, [allRecords]);
 
   useEffect(() => {
+    studentByIdRef.current = studentById;
+  }, [studentById]);
+
+  useEffect(() => {
+    onActiveStudentChangeRef.current = onActiveStudentChange;
+  }, [onActiveStudentChange]);
+
+  useEffect(() => {
     enrolledCandidatesRef.current = enrolledCandidates;
+    // Reset status gagal saat cakupan filter kelas berganti
+    tracksRef.current.forEach((t) => {
+      if (t.matchStatus === 'unmatched') {
+        t.matchStatus = 'scanning';
+        t.retryAfter = 0;
+      }
+    });
   }, [enrolledCandidates]);
 
   useEffect(() => {
@@ -231,9 +397,19 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
   }, [soundEnabled]);
 
   useEffect(() => {
-    const syncRoster = () => setRoster(loadStudentRoster());
-    window.addEventListener('storage', syncRoster);
-    return () => window.removeEventListener('storage', syncRoster);
+    const handleStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === ROSTER_STORAGE_KEY) {
+        setRoster(loadStudentRoster());
+      }
+      if (!e.key || e.key === ATTENDANCE_STORAGE_KEY) {
+        const fresh = loadAllAttendanceRecords();
+        allRecordsRef.current = fresh;
+        setAllRecords(fresh);
+      }
+      setLastSyncedLabel(`${getJakartaNow().timeHHMM} WIB`);
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
   }, []);
 
   useEffect(() => {
@@ -266,30 +442,36 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
 
   const monthLogs = useMemo(
     () =>
-      studentRecords
+      scopedRecords
         .filter((r) => (r.attendanceMonth || r.attendanceDate.slice(0, 7)) === selectedMonth)
-        .sort((a, b) => b.attendanceDate.localeCompare(a.attendanceDate)),
-    [studentRecords, selectedMonth]
+        .sort(
+          (a, b) =>
+            b.attendanceDate.localeCompare(a.attendanceDate) ||
+            (b.checkInTime || '').localeCompare(a.checkInTime || '')
+        ),
+    [scopedRecords, selectedMonth]
   );
 
   const availableMonths = useMemo(() => {
     const set = new Set<string>(monthlyRecaps.map((m) => m.periodMonth));
-    set.add(getTodayDateString().slice(0, 7));
+    set.add(getWibDateAndTime().month);
     set.add(selectedMonth);
     return Array.from(set).sort((a, b) => b.localeCompare(a));
   }, [monthlyRecaps, selectedMonth]);
 
-  // Simpan ke localStorage & beritahu parent banner
+  // Beritahu parent banner persentase kehadiran siswa aktif / filter terpilih
   useEffect(() => {
-    saveAllAttendanceRecords(allRecords);
-    const latest = monthlyRecaps[0];
-    if (latest && onStatsChange) {
+    if (!onStatsChange) return;
+    const bannerRecords = allRecords.filter((r) => r.studentId === studentId);
+    const bannerRecaps = computeMonthlyRecaps(bannerRecords);
+    const latest = bannerRecaps[0] ?? monthlyRecaps[0];
+    if (latest) {
       onStatsChange({
         monthLabel: formatMonthLabel(latest.periodMonth),
         attendancePercentage: latest.attendancePercentage,
       });
     }
-  }, [allRecords, monthlyRecaps, onStatsChange]);
+  }, [allRecords, studentId, monthlyRecaps, onStatsChange]);
 
   // Matikan stream kamera saat unmount
   useEffect(() => {
@@ -328,7 +510,8 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
     serverDate?: string,
     serverTime?: string
   ): AutoCroppedEntry | null => {
-    const today = serverDate || getTodayDateString();
+    const wib = getWibDateAndTime();
+    const today = serverDate || wib.date;
     if (
       allRecordsRef.current.some(
         (item) => item.studentId === target.id && item.attendanceDate === today
@@ -338,14 +521,14 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
     }
 
     const month = today.slice(0, 7);
-    const nowTime = serverTime || getNowTimeString();
+    const nowTime = serverTime || wib.time;
     const status: AttendanceStatus = nowTime > '07:00:00' ? 'Terlambat' : 'Hadir';
     const isLate = status === 'Terlambat';
     const safeConfidence = Math.round(Math.max(0, Math.min(100, confidence)) * 10) / 10;
 
     const summary =
       summaryText ||
-      `Cocok 1:1 foto backend • ${target.fullName} (${target.className}) — ${safeConfidence.toFixed(1)}%`;
+      `Cocok 1:1 foto database • ${target.fullName} (${target.className}) — ${safeConfidence.toFixed(1)}%`;
 
     const newRecord: AttendanceRecord = {
       id: `att-${target.id}-${today}`,
@@ -360,26 +543,24 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
       aiSummary: summary,
       snapshotDataUrl: croppedFaceUrl,
       location: 'Kampus SMK YAPEK Gombong',
-      notes: `Pencocokan AI vs Foto Backend (${safeConfidence.toFixed(1)}%) • ${
+      notes: `Pencocokan AI vs Foto Database (${safeConfidence.toFixed(1)}%) • ${
         isLate
           ? `Melewati 07:00 WIB (${nowTime.slice(0, 5)} WIB)`
           : `Tepat waktu (${nowTime.slice(0, 5)} WIB)`
       }`,
     };
 
-    allRecordsRef.current = [newRecord, ...allRecordsRef.current].sort((a, b) =>
-      b.attendanceDate.localeCompare(a.attendanceDate)
+    const next = [
+      newRecord,
+      ...allRecordsRef.current.filter(
+        (item) => !(item.studentId === target.id && item.attendanceDate === today)
+      ),
+    ].sort(
+      (a, b) =>
+        b.attendanceDate.localeCompare(a.attendanceDate) ||
+        (b.checkInTime || '').localeCompare(a.checkInTime || '')
     );
-
-    setAllRecords((prev) => {
-      if (prev.some((item) => item.studentId === target.id && item.attendanceDate === today)) {
-        return prev;
-      }
-      return [newRecord, ...prev].sort((a, b) =>
-        b.attendanceDate.localeCompare(a.attendanceDate)
-      );
-    });
-
+    persistRecords(next);
     setSelectedMonth(month);
 
     const entry: AutoCroppedEntry = {
@@ -460,6 +641,11 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
         track.confidence = Number(res.confidence) || 0;
         track.unmatchedMessage = undefined;
 
+        const matchedDbStudent = studentByIdRef.current.get(matchedCandidate.id);
+        if (matchedDbStudent && onActiveStudentChangeRef.current) {
+          onActiveStudentChangeRef.current(matchedDbStudent);
+        }
+
         const saved = autoSaveMatchedAttendance(
           matchedCandidate,
           croppedFaceUrl,
@@ -472,10 +658,10 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
           if (soundEnabledRef.current) playCaptureChime('success');
           setNotice({
             type: 'success',
-            text: `Wajah cocok dengan foto backend: ${saved.studentName} (${saved.className}) • Skor ${saved.confidence.toFixed(1)}% • Tersimpan pukul ${saved.timeWib.slice(0, 5)} WIB.`,
+            text: `Wajah cocok dengan foto database: ${saved.studentName} (${saved.className}) • Skor ${saved.confidence.toFixed(1)}% • Tersimpan pukul ${saved.timeWib.slice(0, 5)} WIB.`,
           });
         } else {
-          const today = res.serverDateWib || getTodayDateString();
+          const today = res.serverDateWib || getWibDateAndTime().date;
           const existing = allRecordsRef.current.find(
             (r) => r.studentId === matchedCandidate.id && r.attendanceDate === today
           );
@@ -547,7 +733,7 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
       setLiveAnalysis(analysis);
 
       const now = Date.now();
-      const today = getTodayDateString();
+      const today = getWibDateAndTime().date;
       const candidatesCount = enrolledCandidatesRef.current.length;
       const faces =
         analysis.detectedFaces && analysis.detectedFaces.length > 0
@@ -752,7 +938,7 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
   const startCamera = async () => {
     setCameraError(null);
     setNotice(null);
-    setRoster(loadStudentRoster());
+    syncFromDatabase(false);
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setCameraError(
@@ -779,18 +965,24 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
 
   const handleSubmitLeave = (e: React.FormEvent) => {
     e.preventDefault();
+    const targetStudent = studentById.get(leaveStudentId);
+    if (!targetStudent) {
+      setNotice({ type: 'error', text: 'Pilih siswa aktif dari database terlebih dahulu.' });
+      return;
+    }
     const cleanNote = sanitizeTextInput(leaveNote.trim(), 240);
     if (!cleanNote) {
       setNotice({ type: 'error', text: 'Mohon isi alasan keterangan izin atau sakit.' });
       return;
     }
 
-    const today = getTodayDateString();
-    const month = today.slice(0, 7);
+    const wib = getWibDateAndTime();
+    const today = wib.date;
+    const month = wib.month;
 
     const newRecord: AttendanceRecord = {
-      id: `att-${studentId}-${today}`,
-      studentId,
+      id: `att-${targetStudent.id}-${today}`,
+      studentId: targetStudent.id,
       attendanceDate: today,
       attendanceMonth: month,
       checkInTime: null,
@@ -804,51 +996,84 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
       notes: cleanNote,
     };
 
-    setAllRecords((prev) => {
-      const filtered = prev.filter(
-        (item) => !(item.studentId === studentId && item.attendanceDate === today)
-      );
-      return [newRecord, ...filtered].sort((a, b) =>
-        b.attendanceDate.localeCompare(a.attendanceDate)
-      );
-    });
+    const next = [
+      newRecord,
+      ...allRecordsRef.current.filter(
+        (item) => !(item.studentId === targetStudent.id && item.attendanceDate === today)
+      ),
+    ].sort(
+      (a, b) =>
+        b.attendanceDate.localeCompare(a.attendanceDate) ||
+        (b.checkInTime || '').localeCompare(a.checkInTime || '')
+    );
+    persistRecords(next);
 
     setLeaveNote('');
     setSelectedMonth(month);
     setNotice({
       type: 'success',
-      text: `Pengajuan ${leaveStatus} untuk tanggal ${today} berhasil dicatat dan diakumulasikan ke rekap ${formatMonthLabel(month)}.`,
+      text: `Pengajuan ${leaveStatus} untuk ${targetStudent.fullName} (${targetStudent.className}) tanggal ${today} berhasil disimpan ke database.`,
     });
   };
 
-  const buildMonthlyReport = () => ({
-    title: `REKAP PRESENSI SISWA - ${studentName.toUpperCase()}`,
-    subtitle: `NISN: ${nisn} • Kelas: ${classNameLabel} • Periode: ${formatMonthLabel(selectedMonth)}`,
-    fileName: `rekap_presensi_${selectedMonth}_${nisn}`,
-    headers: ['No', 'Tanggal', 'Jam Masuk', 'Status', 'Metode', 'Verifikasi AI', 'Skor AI (%)', 'Ringkasan / Catatan'],
-    rows: monthLogs.map((log, idx) => [
-      idx + 1,
-      log.attendanceDate,
-      log.checkInTime ? `${log.checkInTime.slice(0, 5)} WIB` : '-',
-      log.status,
-      log.attendanceMethod,
-      log.aiVerified ? 'Ya' : 'Tidak',
-      log.aiConfidence !== null ? log.aiConfidence.toFixed(1) : '-',
-      log.aiSummary || log.notes || '-',
-    ]),
-    centerColumns: [0, 1, 2, 3, 4, 5, 6],
-    orientation: 'landscape' as const,
-    filterInfo: `Periode: ${formatMonthLabel(selectedMonth)} • Kelas: ${classNameLabel}`,
-    summaryItems: [
-      { label: 'Hadir', value: selectedRecap.totalHadir },
-      { label: 'Terlambat', value: selectedRecap.totalTerlambat },
-      { label: 'Sakit', value: selectedRecap.totalSakit },
-      { label: 'Izin', value: selectedRecap.totalIzin },
-      { label: 'Alpa', value: selectedRecap.totalAlpa },
-      { label: 'Terverifikasi AI', value: selectedRecap.totalAiVerified },
-      { label: '% Kehadiran', value: `${selectedRecap.attendancePercentage.toFixed(1)}%` },
-    ],
-  });
+  const buildMonthlyReport = () => {
+    const selectedStudent =
+      recapStudentFilter !== 'ALL' ? studentById.get(recapStudentFilter) ?? null : null;
+    const scopeLabel = selectedStudent
+      ? `${selectedStudent.fullName} (NIS: ${selectedStudent.nis} • ${selectedStudent.className})`
+      : classFilter === 'ALL'
+        ? 'Semua Kelas & Semua Siswa (Database)'
+        : `Kelas ${classFilter} (Semua Siswa)`;
+
+    return {
+      title: selectedStudent
+        ? `REKAP PRESENSI SISWA - ${selectedStudent.fullName.toUpperCase()}`
+        : `REKAP PRESENSI AI - ${classFilter === 'ALL' ? 'SEMUA KELAS' : classFilter.toUpperCase()}`,
+      subtitle: `${scopeLabel} • Periode: ${formatMonthLabel(selectedMonth)}`,
+      fileName: `rekap_presensi_${selectedMonth}_${selectedStudent ? selectedStudent.nis : classFilter.replace(/\s+/g, '_')}`,
+      headers: [
+        'No',
+        'NIS',
+        'Nama Siswa',
+        'Kelas',
+        'Tanggal',
+        'Jam Masuk',
+        'Status',
+        'Metode',
+        'Verifikasi AI',
+        'Skor AI (%)',
+        'Ringkasan / Catatan',
+      ],
+      rows: monthLogs.map((log, idx) => {
+        const st = studentById.get(log.studentId);
+        return [
+          idx + 1,
+          st?.nis || '-',
+          st?.fullName || log.studentId,
+          st?.className || '-',
+          log.attendanceDate,
+          log.checkInTime ? `${log.checkInTime.slice(0, 5)} WIB` : '-',
+          log.status,
+          log.attendanceMethod,
+          log.aiVerified ? 'Ya' : 'Tidak',
+          log.aiConfidence !== null ? log.aiConfidence.toFixed(1) : '-',
+          log.aiSummary || log.notes || '-',
+        ];
+      }),
+      centerColumns: [0, 1, 3, 4, 5, 6, 7, 8, 9],
+      orientation: 'landscape' as const,
+      filterInfo: `Periode: ${formatMonthLabel(selectedMonth)} • Cakupan: ${scopeLabel}`,
+      summaryItems: [
+        { label: 'Hadir', value: selectedRecap.totalHadir },
+        { label: 'Terlambat', value: selectedRecap.totalTerlambat },
+        { label: 'Sakit', value: selectedRecap.totalSakit },
+        { label: 'Izin', value: selectedRecap.totalIzin },
+        { label: 'Alpa', value: selectedRecap.totalAlpa },
+        { label: 'Terverifikasi AI', value: selectedRecap.totalAiVerified },
+        { label: '% Kehadiran', value: `${selectedRecap.attendancePercentage.toFixed(1)}%` },
+      ],
+    };
+  };
 
   const chartMonths = [...monthlyRecaps].sort((a, b) => a.periodMonth.localeCompare(b.periodMonth));
 
@@ -896,52 +1121,75 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
               </div>
             </div>
 
-            {todayRecord ? (
-              <span
-                className={`px-3 py-1 rounded-full text-[11px] font-bold border ${getStatusBadgeClass(
-                  todayRecord.status
-                )}`}
-              >
-                Hari Ini: {todayRecord.status}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-3 py-1 rounded-full text-[11px] font-bold bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                Hari Ini ({todayWib}): {todayPresentCount}/{classScopedActiveRoster.length} Hadir
               </span>
-            ) : (
-              <span className="px-3 py-1 rounded-full text-[11px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                Belum Presensi Hari Ini
-              </span>
-            )}
+            </div>
           </div>
 
-          {/* Info Pencocokan Ketat vs Foto Backend & Kontrol Suara */}
+          {/* Filter Kelas Database, Sinkronisasi & Kontrol Suara */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 text-xs">
             <div className="flex flex-wrap items-center gap-2 text-slate-700 dark:text-slate-200">
               <Camera className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-              <span className="font-bold">Cocokkan 1:1 Frame Penuh vs Foto Backend</span>
-              <span className="text-slate-400">•</span>
+              <span className="font-bold">Cakupan Database:</span>
+              <select
+                value={classFilter}
+                onChange={(e) => setClassFilter(e.target.value)}
+                aria-label="Filter kelas database untuk pencocokan wajah AI"
+                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold text-slate-800 dark:text-slate-200"
+              >
+                <option value="ALL">Semua Kelas ({activeRoster.length} siswa)</option>
+                {classOptions.map((cls) => (
+                  <option key={cls} value={cls}>
+                    {cls} ({activeRoster.filter((s) => s.className === cls).length} siswa)
+                  </option>
+                ))}
+              </select>
               <span className="font-semibold text-slate-500 dark:text-slate-400">
-                {enrolledCandidates.length} foto wajah backend siap dicocokkan
-                {totalEnrolledCount > 12 ? ` (dari ${totalEnrolledCount} tersimpan)` : ''}
-              </span>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
-                Rekap 1x / Siswa
+                {enrolledCandidates.length} siap cocok
+                {totalEnrolledCount > 12 ? ` (maks 12 dari ${totalEnrolledCount} foto di filter ini)` : ''}
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setSoundEnabled((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-              aria-label="Aktifkan atau bisukan suara deteksi"
-            >
-              {soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-emerald-600" /> : <VolumeX className="w-3.5 h-3.5 text-slate-400" />}
-              <span>{soundEnabled ? 'Suara Aktif' : 'Senyap'}</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => syncFromDatabase(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                title={`Sinkron terakhir: ${lastSyncedLabel}`}
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-[#0F4374] dark:text-sky-400" />
+                <span>Sinkronkan Data</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSoundEnabled((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Aktifkan atau bisukan suara deteksi"
+              >
+                {soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-emerald-600" /> : <VolumeX className="w-3.5 h-3.5 text-slate-400" />}
+                <span>{soundEnabled ? 'Suara Aktif' : 'Senyap'}</span>
+              </button>
+            </div>
           </div>
+
+          {totalEnrolledCount > 12 && (
+            <div className="p-3 rounded-2xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-200 text-xs flex items-start gap-2">
+              <Users className="w-4 h-4 flex-shrink-0 mt-0.5 text-sky-600" />
+              <span>
+                Terdapat <strong>{totalEnrolledCount}</strong> foto wajah aktif pada cakupan ini (batas pencocokan AI per scan adalah <strong>12 foto</strong>). Pilih <strong>Kelas spesifik</strong> pada dropdown Cakupan Database di atas agar seluruh siswa di kelas tersebut ikut terdeteksi akurat.
+              </span>
+            </div>
+          )}
 
           {enrolledCandidates.length === 0 && (
             <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5 text-amber-600" />
               <span>
-                Belum ada foto referensi wajah di Backend Admin. Daftarkan wajah siswa terlebih dahulu di menu <strong>Admin CMS → Presensi → Deteksi AI Wajah → Daftar Foto Wajah Siswa</strong> agar pencocokan akurat dan tidak salah orang.
+                {totalEnrolledGlobal > 0 && classFilter !== 'ALL'
+                  ? `Belum ada foto wajah terdaftar untuk kelas ${classFilter}. Pilih kelas lain atau daftarkan foto wajah siswa di menu Admin CMS → Presensi.`
+                  : 'Belum ada foto referensi wajah di Backend Admin. Daftarkan wajah siswa terlebih dahulu di menu Admin CMS → Presensi → Deteksi AI Wajah → Daftar Foto Wajah Siswa agar pencocokan akurat dan tidak salah orang.'}
               </span>
             </div>
           )}
@@ -1056,13 +1304,13 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
             </div>
           )}
 
-          {/* Galeri Ringkas Hasil Tangkapan Frame Penuh & Perbandingan Foto Backend */}
-          {(recentCrops.length > 0 || todayRecord?.snapshotDataUrl) && (
+          {/* Galeri Ringkas Hasil Tangkapan Frame Penuh & Perbandingan Foto Database */}
+          {galleryEntries.length > 0 && (
             <div className="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-bold text-emerald-900 dark:text-emerald-200">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                  <span>Hasil Tangkapan Kamera Cocok Foto Backend</span>
+                  <span>Hasil Tangkapan Kamera Cocok Foto Database ({galleryEntries.length})</span>
                 </div>
                 <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
                   Frame Penuh vs Foto Referensi
@@ -1070,26 +1318,7 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {(recentCrops.length > 0
-                  ? recentCrops
-                  : todayRecord?.snapshotDataUrl
-                    ? [
-                        {
-                          id: todayRecord.id,
-                          studentId,
-                          studentName,
-                          className: classNameLabel,
-                          attendanceDate: todayRecord.attendanceDate,
-                          timeWib: todayRecord.checkInTime || '00:00:00',
-                          status: todayRecord.status,
-                          confidence: todayRecord.aiConfidence ?? 95,
-                          croppedFaceUrl: todayRecord.snapshotDataUrl,
-                          backendPhotoUrl:
-                            roster.find((s) => s.id === studentId)?.facePhotoUrl || null,
-                        },
-                      ]
-                    : []
-                ).map((item) => (
+                {galleryEntries.map((item) => (
                   <div
                     key={item.id}
                     className="flex items-center gap-3 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-emerald-200/80 dark:border-emerald-800/80"
@@ -1144,6 +1373,24 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
               <span>Pengajuan Izin / Sakit</span>
             </h3>
             <form onSubmit={handleSubmitLeave} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Siswa (Database Aktif)
+                </label>
+                <select
+                  value={leaveStudentId}
+                  onChange={(e) => setLeaveStudentId(e.target.value)}
+                  aria-label="Pilih siswa untuk pengajuan izin atau sakit"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                >
+                  {activeRoster.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.fullName} — {st.className} (NIS {st.nis})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                   Status Ketidakhadiran
@@ -1219,6 +1466,24 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={recapStudentFilter}
+              onChange={(e) => setRecapStudentFilter(e.target.value)}
+              aria-label="Filter siswa pada rekap presensi"
+              className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-800 dark:text-slate-200"
+            >
+              <option value="ALL">
+                {classFilter === 'ALL'
+                  ? `Semua Siswa (${classScopedActiveRoster.length})`
+                  : `Semua Siswa ${classFilter} (${classScopedActiveRoster.length})`}
+              </option>
+              {classScopedActiveRoster.map((st) => (
+                <option key={st.id} value={st.id}>
+                  {st.fullName} ({st.nis})
+                </option>
+              ))}
+            </select>
+
             <select
               value={selectedMonth}
               onChange={(e) => setSelectedMonth(e.target.value)}
@@ -1367,7 +1632,10 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
               <thead className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 uppercase text-[10px] font-bold">
                 <tr>
                   <th className="py-3 px-3 border border-slate-200 dark:border-slate-700 text-center w-10">No</th>
-                  <th className="py-3 px-3 border border-slate-200 dark:border-slate-700 text-center w-14">Wajah</th>
+                  <th className="py-3 px-3 border border-slate-200 dark:border-slate-700 text-center w-16">Frame</th>
+                  <th className="py-3 px-3 border border-slate-200 dark:border-slate-700">NIS</th>
+                  <th className="py-3 px-3 border border-slate-200 dark:border-slate-700">Nama Siswa</th>
+                  <th className="py-3 px-3 border border-slate-200 dark:border-slate-700">Kelas</th>
                   <th className="py-3 px-4 border border-slate-200 dark:border-slate-700">Tanggal</th>
                   <th className="py-3 px-3 border border-slate-200 dark:border-slate-700">Jam Masuk</th>
                   <th className="py-3 px-3 border border-slate-200 dark:border-slate-700 text-center">Status</th>
@@ -1379,12 +1647,14 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
               <tbody>
                 {monthLogs.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-8 text-center text-slate-400 border border-slate-200 dark:border-slate-700">
+                    <td colSpan={11} className="py-8 text-center text-slate-400 border border-slate-200 dark:border-slate-700">
                       Belum ada catatan kehadiran pada bulan {formatMonthLabel(selectedMonth)}.
                     </td>
                   </tr>
                 ) : (
-                  monthLogs.map((log, idx) => (
+                  monthLogs.map((log, idx) => {
+                    const st = studentById.get(log.studentId);
+                    return (
                     <tr key={log.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
                       <td className="py-3 px-3 border border-slate-200 dark:border-slate-700 text-center font-mono text-slate-500">
                         {idx + 1}
@@ -1393,12 +1663,21 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
                         {log.snapshotDataUrl ? (
                           <img
                             src={safeImageSrc(log.snapshotDataUrl)}
-                            alt={`Wajah ${log.attendanceDate}`}
-                            className="w-9 h-9 rounded-lg object-cover border border-emerald-300 dark:border-emerald-700 mx-auto"
+                            alt={`Frame ${st?.fullName || log.studentId} ${log.attendanceDate}`}
+                            className="w-12 h-9 rounded-lg object-cover border border-emerald-300 dark:border-emerald-700 mx-auto"
                           />
                         ) : (
                           <span className="text-[10px] text-slate-400">-</span>
                         )}
+                      </td>
+                      <td className="py-3 px-3 border border-slate-200 dark:border-slate-700 font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {st?.nis || '-'}
+                      </td>
+                      <td className="py-3 px-3 border border-slate-200 dark:border-slate-700 font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                        {st?.fullName || log.studentId}
+                      </td>
+                      <td className="py-3 px-3 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {st?.className || '-'}
                       </td>
                       <td className="py-3 px-4 border border-slate-200 dark:border-slate-700 font-bold text-slate-900 dark:text-white whitespace-nowrap">
                         {log.attendanceDate}
@@ -1431,7 +1710,8 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
                         {log.aiSummary || log.notes || '-'}
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>

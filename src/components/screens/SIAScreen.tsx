@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { DEMO_SCHEDULE, DEMO_GRADES } from '../../data/schoolData';
 import {
   Calendar,
@@ -15,9 +15,13 @@ import {
 } from 'lucide-react';
 import { AICameraAttendancePanel } from '../sia/AICameraAttendancePanel';
 import {
+  ATTENDANCE_STORAGE_KEY,
+  ROSTER_STORAGE_KEY,
+  StudentRosterItem,
   computeMonthlyRecaps,
   formatMonthLabel,
   loadAllAttendanceRecords,
+  loadStudentRoster,
 } from '../../data/attendanceData';
 import {
   printBorderedReport,
@@ -29,23 +33,75 @@ interface SIAScreenProps {
   isDarkMode: boolean;
 }
 
+function getStudentBannerStats(studentId: string): {
+  monthLabel: string;
+  attendancePercentage: number;
+} {
+  const all = loadAllAttendanceRecords();
+  const studentRecs = all.filter((r) => r.studentId === studentId);
+  const recaps = computeMonthlyRecaps(studentRecs.length > 0 ? studentRecs : all);
+  const latest = recaps[0];
+  return {
+    monthLabel: latest ? formatMonthLabel(latest.periodMonth) : 'Bulan Ini',
+    attendancePercentage: latest ? latest.attendancePercentage : 0,
+  };
+}
+
 export const SIAScreen: React.FC<SIAScreenProps> = ({ isDarkMode: _isDarkMode }) => {
   const [selectedDay, setSelectedDay] = useState<string>('Senin');
   const [activeTab, setActiveTab] = useState<'jadwal' | 'nilai' | 'presensi' | 'materi'>('jadwal');
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
+  const [roster, setRoster] = useState<StudentRosterItem[]>(() => loadStudentRoster());
+  const [activeStudentId, setActiveStudentId] = useState<string>(() => {
+    const initial = loadStudentRoster();
+    return initial.find((s) => s.status === 'Aktif')?.id ?? initial[0]?.id ?? 'std-001';
+  });
+
+  const activeStudent = useMemo<StudentRosterItem>(() => {
+    const match = roster.find((s) => s.id === activeStudentId);
+    if (match) return match;
+    const firstActive = roster.find((s) => s.status === 'Aktif') ?? roster[0];
+    return (
+      firstActive ?? {
+        id: 'std-001',
+        nis: '24251001',
+        nisn: '0072819283',
+        fullName: 'Ahmad Fauzi Alamsyah',
+        initials: 'AF',
+        className: 'XI TKJ 1',
+        majorCode: 'TKJ',
+        academicYear: '2026/2027',
+        homeroomTeacher: 'Budi Santoso, S.Kom.',
+        parentName: '',
+        parentPhone: '',
+        facePhotoUrl: null,
+        faceEnrolledAt: null,
+        status: 'Aktif',
+      }
+    );
+  }, [roster, activeStudentId]);
+
   const [attendanceBanner, setAttendanceBanner] = useState<{
     monthLabel: string;
     attendancePercentage: number;
-  }>(() => {
-    const recaps = computeMonthlyRecaps(
-      loadAllAttendanceRecords().filter((r) => r.studentId === 'std-001')
-    );
-    const latest = recaps[0];
-    return {
-      monthLabel: latest ? formatMonthLabel(latest.periodMonth) : 'Bulan Ini',
-      attendancePercentage: latest ? latest.attendancePercentage : 0,
+  }>(() => getStudentBannerStats(activeStudent.id));
+
+  useEffect(() => {
+    setAttendanceBanner(getStudentBannerStats(activeStudent.id));
+  }, [activeStudent.id]);
+
+  useEffect(() => {
+    const handleStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === ROSTER_STORAGE_KEY) {
+        setRoster(loadStudentRoster());
+      }
+      if (!e.key || e.key === ATTENDANCE_STORAGE_KEY || e.key === ROSTER_STORAGE_KEY) {
+        setAttendanceBanner(getStudentBannerStats(activeStudent.id));
+      }
     };
-  });
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, [activeStudent.id]);
 
   const handleAttendanceStatsChange = useCallback(
     (stats: { monthLabel: string; attendancePercentage: number }) => {
@@ -53,6 +109,10 @@ export const SIAScreen: React.FC<SIAScreenProps> = ({ isDarkMode: _isDarkMode })
     },
     []
   );
+
+  const handleActiveStudentChange = useCallback((student: StudentRosterItem) => {
+    setActiveStudentId(student.id);
+  }, []);
 
   const days = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat'];
   const filteredSchedule = DEMO_SCHEDULE.filter((s) => s.day === selectedDay);
@@ -64,23 +124,28 @@ export const SIAScreen: React.FC<SIAScreenProps> = ({ isDarkMode: _isDarkMode })
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div className="flex items-center gap-4">
             <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-gradient-to-tr from-[#0F4374] to-sky-500 text-white flex items-center justify-center font-bold text-2xl shadow-md flex-shrink-0">
-              AF
+              {activeStudent.initials}
             </div>
             <div className="space-y-1">
               <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white">
-                  Ahmad Fauzi Alamsyah
+                  {activeStudent.fullName}
                 </h2>
                 <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
-                  Siswa Aktif
+                  Siswa {activeStudent.status}
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                Kelas: <strong className="text-slate-800 dark:text-slate-200">XI TKJ 1</strong> • NISN:{' '}
-                <strong className="text-slate-800 dark:text-slate-200">0072819283</strong>
+                Kelas: <strong className="text-slate-800 dark:text-slate-200">{activeStudent.className}</strong> • NIS:{' '}
+                <strong className="text-slate-800 dark:text-slate-200">{activeStudent.nis}</strong>
+                {activeStudent.nisn ? (
+                  <>
+                    {' '}• NISN: <strong className="text-slate-800 dark:text-slate-200">{activeStudent.nisn}</strong>
+                  </>
+                ) : null}
               </p>
               <p className="text-xs text-slate-400">
-                Wali Kelas: Budi Santoso, S.Kom. • Kurikulum Merdeka Kejuruan
+                Wali Kelas: {activeStudent.homeroomTeacher} • Tahun Ajaran {activeStudent.academicYear}
               </p>
             </div>
           </div>
@@ -214,7 +279,9 @@ export const SIAScreen: React.FC<SIAScreenProps> = ({ isDarkMode: _isDarkMode })
           <div className="p-6 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h3 className="text-lg font-bold text-slate-900 dark:text-white">Transkrip Nilai Akademik Siswa</h3>
-              <p className="text-xs text-slate-500">Tahun Ajaran 2026/2027 • Semester 1 (Ganjil) • Ahmad Fauzi Alamsyah (XI TKJ 1)</p>
+              <p className="text-xs text-slate-500">
+                Tahun Ajaran {activeStudent.academicYear} • Semester 1 (Ganjil) • {activeStudent.fullName} ({activeStudent.className})
+              </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -222,13 +289,13 @@ export const SIAScreen: React.FC<SIAScreenProps> = ({ isDarkMode: _isDarkMode })
                 onClick={() =>
                   printBorderedReport({
                     title: 'TRANSKRIP NILAI AKADEMIK (E-RAPOR)',
-                    subtitle: 'Ahmad Fauzi Alamsyah • NISN: 0072819283 • Kelas: XI TKJ 1',
-                    fileName: 'erapor_0072819283_ganjil',
+                    subtitle: `${activeStudent.fullName} • NIS: ${activeStudent.nis} • Kelas: ${activeStudent.className}`,
+                    fileName: `erapor_${activeStudent.nis}_ganjil`,
                     headers: ['No', 'Mata Pelajaran', 'Pengajar', 'KKM', 'Pengetahuan', 'Keterampilan', 'Predikat', 'Status'],
                     rows: DEMO_GRADES.map((g, i) => [i + 1, g.subject, g.teacher, g.kkm, g.knowledgeScore, g.skillScore, g.grade, g.status]),
                     centerColumns: [0, 3, 4, 5, 6, 7],
                     orientation: 'portrait',
-                    signatureRight: { title: 'Wali Kelas XI TKJ 1', name: 'Budi Santoso, S.Kom.' },
+                    signatureRight: { title: `Wali Kelas ${activeStudent.className}`, name: activeStudent.homeroomTeacher },
                   })
                 }
                 className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold flex items-center gap-1.5"
@@ -241,8 +308,8 @@ export const SIAScreen: React.FC<SIAScreenProps> = ({ isDarkMode: _isDarkMode })
                 onClick={() =>
                   exportBorderedExcel({
                     title: 'TRANSKRIP NILAI AKADEMIK (E-RAPOR)',
-                    subtitle: 'Ahmad Fauzi Alamsyah • NISN: 0072819283 • Kelas: XI TKJ 1',
-                    fileName: 'erapor_0072819283_ganjil',
+                    subtitle: `${activeStudent.fullName} • NIS: ${activeStudent.nis} • Kelas: ${activeStudent.className}`,
+                    fileName: `erapor_${activeStudent.nis}_ganjil`,
                     headers: ['No', 'Mata Pelajaran', 'Pengajar', 'KKM', 'Pengetahuan', 'Keterampilan', 'Predikat', 'Status'],
                     rows: DEMO_GRADES.map((g, i) => [i + 1, g.subject, g.teacher, g.kkm, g.knowledgeScore, g.skillScore, g.grade, g.status]),
                     centerColumns: [0, 3, 4, 5, 6, 7],
@@ -259,13 +326,13 @@ export const SIAScreen: React.FC<SIAScreenProps> = ({ isDarkMode: _isDarkMode })
                 onClick={() =>
                   exportBorderedPdf({
                     title: 'TRANSKRIP NILAI AKADEMIK (E-RAPOR)',
-                    subtitle: 'Ahmad Fauzi Alamsyah • NISN: 0072819283 • Kelas: XI TKJ 1',
-                    fileName: 'erapor_0072819283_ganjil',
+                    subtitle: `${activeStudent.fullName} • NIS: ${activeStudent.nis} • Kelas: ${activeStudent.className}`,
+                    fileName: `erapor_${activeStudent.nis}_ganjil`,
                     headers: ['No', 'Mata Pelajaran', 'Pengajar', 'KKM', 'Pengetahuan', 'Keterampilan', 'Predikat', 'Status'],
                     rows: DEMO_GRADES.map((g, i) => [i + 1, g.subject, g.teacher, g.kkm, g.knowledgeScore, g.skillScore, g.grade, g.status]),
                     centerColumns: [0, 3, 4, 5, 6, 7],
                     orientation: 'portrait',
-                    signatureRight: { title: 'Wali Kelas XI TKJ 1', name: 'Budi Santoso, S.Kom.' },
+                    signatureRight: { title: `Wali Kelas ${activeStudent.className}`, name: activeStudent.homeroomTeacher },
                   })
                 }
                 className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5"
@@ -323,11 +390,12 @@ export const SIAScreen: React.FC<SIAScreenProps> = ({ isDarkMode: _isDarkMode })
       {/* TAB 3: PRESENSI KAMERA AI & REKAP BULANAN */}
       {activeTab === 'presensi' && (
         <AICameraAttendancePanel
-          studentId="std-001"
-          studentName="Ahmad Fauzi Alamsyah"
-          classNameLabel="XI TKJ 1"
-          nisn="0072819283"
+          studentId={activeStudent.id}
+          studentName={activeStudent.fullName}
+          classNameLabel={activeStudent.className}
+          nisn={activeStudent.nisn || activeStudent.nis}
           onStatsChange={handleAttendanceStatsChange}
+          onActiveStudentChange={handleActiveStudentChange}
         />
       )}
 
