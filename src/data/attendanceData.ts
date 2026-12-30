@@ -22,7 +22,22 @@ export interface StudentRosterItem {
   parentPhone: string;
   facePhotoUrl: string | null;
   faceEnrolledAt: string | null;
+  faceCropSizeBytes?: number | null;
+  faceAiVerified?: boolean;
+  faceSource?: 'auto-camera' | 'manual-camera' | 'upload' | null;
   status: 'Aktif' | 'Cuti' | 'Lulus' | 'Pindah';
+}
+
+export interface FaceStorageSaveResult {
+  ok: boolean;
+  totalStudents: number;
+  enrolledCount: number;
+  storedBytes: number;
+  error?: string;
+}
+
+export interface FaceStorageReport extends FaceStorageSaveResult {
+  checkedAt: string;
 }
 
 export interface WaNotificationSettings {
@@ -391,6 +406,17 @@ export function loadStudentRoster(): StudentRosterItem[] {
           parentPhone: normalizeWaPhone(item.parentPhone || ''),
           facePhotoUrl: typeof item.facePhotoUrl === 'string' && item.facePhotoUrl ? item.facePhotoUrl : null,
           faceEnrolledAt: typeof item.faceEnrolledAt === 'string' ? item.faceEnrolledAt : null,
+          faceCropSizeBytes:
+            typeof item.faceCropSizeBytes === 'number' && Number.isFinite(item.faceCropSizeBytes)
+              ? item.faceCropSizeBytes
+              : null,
+          faceAiVerified: Boolean(item.faceAiVerified),
+          faceSource:
+            item.faceSource === 'auto-camera' ||
+            item.faceSource === 'manual-camera' ||
+            item.faceSource === 'upload'
+              ? item.faceSource
+              : null,
           status:
             item.status === 'Cuti' || item.status === 'Lulus' || item.status === 'Pindah'
               ? item.status
@@ -528,12 +554,110 @@ export function buildWaShareUrl(parentPhone: string, message: string): string {
   return `https://wa.me/${normalized}?text=${encodeURIComponent(message)}`;
 }
 
-export function saveStudentRoster(roster: StudentRosterItem[]): void {
+export function estimateDataUrlBytes(dataUrl: string | null | undefined): number {
+  if (!dataUrl || typeof dataUrl !== 'string') return 0;
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) return dataUrl.length;
+  const b64Len = dataUrl.length - commaIdx - 1;
+  return Math.max(0, Math.round((b64Len * 3) / 4));
+}
+
+export function verifyStoredFaces(): FaceStorageReport {
+  const checkedAt = `${getJakartaNow().timeHHMM} WIB`;
   try {
-    localStorage.setItem(ROSTER_STORAGE_KEY, JSON.stringify(roster));
-  } catch {
-    // Abaikan bila kuota localStorage penuh
+    const raw = localStorage.getItem(ROSTER_STORAGE_KEY);
+    if (!raw) {
+      return {
+        ok: true,
+        totalStudents: STUDENT_ROSTER.length,
+        enrolledCount: 0,
+        storedBytes: 0,
+        checkedAt,
+      };
+    }
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return {
+        ok: false,
+        totalStudents: 0,
+        enrolledCount: 0,
+        storedBytes: 0,
+        checkedAt,
+        error: 'Format penyimpanan daftar siswa tidak valid.',
+      };
+    }
+    let enrolledCount = 0;
+    let storedBytes = 0;
+    for (const item of parsed) {
+      if (item && typeof item.facePhotoUrl === 'string' && item.facePhotoUrl.trim().length > 0) {
+        enrolledCount += 1;
+        storedBytes += estimateDataUrlBytes(item.facePhotoUrl);
+      }
+    }
+    return {
+      ok: true,
+      totalStudents: parsed.length,
+      enrolledCount,
+      storedBytes,
+      checkedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      totalStudents: 0,
+      enrolledCount: 0,
+      storedBytes: 0,
+      checkedAt,
+      error: err instanceof Error ? err.message : 'Gagal membaca penyimpanan browser.',
+    };
   }
+}
+
+export function saveStudentRosterWithStatus(roster: StudentRosterItem[]): FaceStorageSaveResult {
+  let enrolledCount = 0;
+  let storedBytes = 0;
+  for (const s of roster) {
+    if (s.facePhotoUrl && s.facePhotoUrl.trim().length > 0) {
+      enrolledCount += 1;
+      storedBytes += estimateDataUrlBytes(s.facePhotoUrl);
+    }
+  }
+  try {
+    const serialized = JSON.stringify(roster);
+    localStorage.setItem(ROSTER_STORAGE_KEY, serialized);
+    // Verifikasi read-back agar penyimpanan wajah benar-benar terdeteksi
+    const readBack = verifyStoredFaces();
+    if (!readBack.ok) {
+      return {
+        ok: false,
+        totalStudents: roster.length,
+        enrolledCount,
+        storedBytes,
+        error: readBack.error || 'Verifikasi baca ulang penyimpanan gagal.',
+      };
+    }
+    return {
+      ok: true,
+      totalStudents: readBack.totalStudents,
+      enrolledCount: readBack.enrolledCount,
+      storedBytes: readBack.storedBytes,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      totalStudents: roster.length,
+      enrolledCount,
+      storedBytes,
+      error:
+        err instanceof Error && /quota/i.test(err.name + ' ' + err.message)
+          ? 'Kuota penyimpanan browser penuh. Hapus sebagian foto lama agar wajah baru bisa disimpan.'
+          : 'Gagal menyimpan data wajah ke penyimpanan browser.',
+    };
+  }
+}
+
+export function saveStudentRoster(roster: StudentRosterItem[]): void {
+  saveStudentRosterWithStatus(roster);
 }
 
 export function loadPromotionHistory(): StudentPromotionLog[] {

@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express, { Request, Response, NextFunction } from "express";
 import path from "path";
 import fs from "fs";
@@ -377,7 +378,7 @@ async function startServer() {
         const interaction = await ai.interactions.create({
           model: "gemini-helium",
           system_instruction:
-            "Anda adalah sistem kurasi foto referensi wajah siswa untuk basis data presensi sekolah. Periksa apakah foto menampilkan tepat 1 wajah manusia menghadap depan dengan pencahayaan cukup, tidak buram, dan layak dijadikan foto referensi. Jawab singkat dalam Bahasa Indonesia.",
+            "Anda adalah sistem kurasi foto referensi wajah siswa (frame penuh tanpa crop dari kamera webcam) untuk basis data presensi sekolah. Periksa apakah foto menampilkan 1 wajah manusia yang jelas dengan pencahayaan memadai untuk dikenali kembali. Jawab singkat dalam Bahasa Indonesia.",
           input: [
             { type: "image", mime_type: probe.mimeType, data: probe.data },
             { type: "text", text: `Evaluasi kelayakan foto referensi wajah untuk siswa "${studentName}".` },
@@ -405,7 +406,12 @@ async function startServer() {
         if (!rawText) {
           return res.status(502).json({ success: false, error: "AI tidak mengembalikan hasil evaluasi foto." });
         }
-        const parsed = JSON.parse(rawText);
+        let parsed: any;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          return res.status(502).json({ success: false, error: "Respons evaluasi AI tidak dapat dibaca." });
+        }
         return res.json({
           success: true,
           mode: "enroll",
@@ -422,9 +428,9 @@ async function startServer() {
         });
       }
 
-      // Mode "match": bandingkan foto kamera dengan foto referensi siswa di database
+      // Mode "match": bandingkan foto kamera dengan foto referensi siswa di database (hingga 12 kandidat)
       const validCandidates = (Array.isArray(candidates) ? candidates : [])
-        .slice(0, 6)
+        .slice(0, 12)
         .map((c: any) => {
           const parsedImg = parseImageDataUrl(c?.photoDataUrl);
           if (!parsedImg) return null;
@@ -446,9 +452,9 @@ async function startServer() {
       }
 
       const contentBlocks: Array<any> = [
-        { type: "text", text: "FOTO UJI (tangkapan kamera saat presensi):" },
+        { type: "text", text: "FOTO UJI (tangkapan frame penuh langsung dari kamera presensi tanpa crop, tidak di-mirror):" },
         { type: "image", mime_type: probe.mimeType, data: probe.data },
-        { type: "text", text: "DAFTAR FOTO REFERENSI SISWA DARI DATABASE:" },
+        { type: "text", text: `DAFTAR ${validCandidates.length} FOTO REFERENSI WAJAH SISWA DARI BASIS DATA BACKEND:` },
       ];
       validCandidates.forEach((c, idx) => {
         contentBlocks.push({
@@ -463,15 +469,15 @@ async function startServer() {
       });
       contentBlocks.push({
         type: "text",
-        text: "Bandingkan wajah pada FOTO UJI dengan setiap foto referensi kandidat. Tentukan apakah ada kecocokan wajah yang jelas dan wajar (bukan layar/foto ulang). Kembalikan matchedStudentId sesuai id kandidat yang cocok, atau string kosong jika tidak ada yang cocok.",
+        text: "Lakukan pencocokan wajah ketat dengan membandingkan jarak & bentuk mata, alis, pangkal/cuping hidung, bibir, garis rahang, dagu, tulang pipi, serta proporsi wajah antara FOTO UJI dan SETIAP foto referensi kandidat. Jangan menebak atau memilih kandidat hanya karena kulit/pencahayaan/latar mirip. Hanya set matched=true jika benar-benar yakin orang yang sama (confidence >= 75) dan bukan foto layar/spoof. Jika ragu atau tidak ada yang cocok, kembalikan matched=false dan matchedStudentId=\"\".",
       });
 
       const interaction = await ai.interactions.create({
         model: "gemini-helium",
         system_instruction:
-          "Anda adalah sistem pencocokan wajah AI untuk backend admin presensi SMK. Bandingkan fitur wajah utama secara objektif dan konservatif (hanya nyatakan cocok jika sangat yakin merupakan orang yang sama). Jawab singkat dalam Bahasa Indonesia.",
+          "Anda adalah sistem verifikasi biometrik wajah presisi tinggi untuk presensi SMK YAPEK Gombong. Utamakan nol salah-cocok (false positive): lebih baik menolak (matched=false) daripada mencocokkan ke siswa yang salah. Bandingkan anatomi fitur wajah secara objektif, pastikan orientasi wajah sesuai, dan jawab singkat dalam Bahasa Indonesia.",
         input: contentBlocks,
-        generation_config: { thinking_level: autoMode ? "minimal" : "low" },
+        generation_config: { thinking_level: autoMode ? "low" : "medium" },
         response_format: {
           type: "text",
           mime_type: "application/json",
@@ -506,10 +512,18 @@ async function startServer() {
       if (!rawText) {
         return res.status(502).json({ success: false, error: "AI tidak mengembalikan hasil pencocokan wajah." });
       }
-      const parsed = JSON.parse(rawText);
-      const matchedCandidate = parsed.matched
-        ? validCandidates.find((c) => c.id === String(parsed.matchedStudentId || "").trim())
-        : null;
+      let parsed: any;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return res.status(502).json({ success: false, error: "Respons pencocokan wajah AI tidak dapat dibaca." });
+      }
+      const confidence = Math.round(Math.max(0, Math.min(100, Number(parsed.confidence) || 0)) * 10) / 10;
+      const MIN_CONFIDENCE_THRESHOLD = 75;
+      const matchedCandidate =
+        Boolean(parsed.matched) && confidence >= MIN_CONFIDENCE_THRESHOLD
+          ? validCandidates.find((c) => c.id === String(parsed.matchedStudentId || "").trim())
+          : null;
 
       const wibNow = getServerJakartaNow();
       const verificationId = `auto-be-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -531,8 +545,14 @@ async function startServer() {
               ? parsed.lightingQuality
               : "Cukup",
           antiSpoofAssessment: parsed.antiSpoofAssessment === "Wajar" ? "Wajar" : "Perlu Cek Ulang",
-          confidence: Math.round(Math.max(0, Math.min(100, Number(parsed.confidence) || 0)) * 10) / 10,
-          summary: String(parsed.summary || "").slice(0, 240),
+          confidence,
+          summary: String(
+            matchedCandidate
+              ? parsed.summary || `Wajah cocok dengan ${matchedCandidate.fullName} (${confidence.toFixed(1)}%).`
+              : parsed.matched && confidence < MIN_CONFIDENCE_THRESHOLD
+                ? `Skor kecocokan (${confidence.toFixed(1)}%) di bawah ambang aman ${MIN_CONFIDENCE_THRESHOLD}%. Mohon hadapkan wajah lebih jelas.`
+                : parsed.summary || "Wajah tidak cocok dengan foto referensi siswa di basis data."
+          ).slice(0, 240),
           recommendation: String(parsed.recommendation || "").slice(0, 240),
           checkedAt: new Date().toISOString(),
           serverDateWib: wibNow.date,

@@ -15,15 +15,13 @@ import {
   Volume2,
   VolumeX,
   Zap,
-  Crop,
+  Camera,
 } from 'lucide-react';
 import {
   AutoFaceDetector,
   LiveFaceAnalysis,
-  NormalizedFaceBox,
   MultiFaceDrawItem,
   drawMultiFaceOverlay,
-  cropFaceFromVideo,
   playCaptureChime,
 } from '../../utils/autoFaceDetector';
 import {
@@ -51,19 +49,25 @@ import {
 export { computeMonthlyRecaps, formatMonthLabel };
 export type { AttendanceRecord, AttendanceStatus, MonthlyAttendanceRecap };
 
-interface TrackedStudentSlot {
+interface EnrolledCandidate {
   id: string;
+  nis: string;
   fullName: string;
   className: string;
+  photoDataUrl: string;
 }
 
 interface FaceTrack {
   trackId: number;
   cx: number;
   cy: number;
-  student: TrackedStudentSlot;
+  matchStatus: 'scanning' | 'matching' | 'matched' | 'unmatched';
+  student: EnrolledCandidate | null;
+  confidence: number | null;
   lockStart: number | null;
+  retryAfter: number;
   lastSeen: number;
+  unmatchedMessage?: string;
 }
 
 interface AutoCroppedEntry {
@@ -76,6 +80,7 @@ interface AutoCroppedEntry {
   status: AttendanceStatus;
   confidence: number;
   croppedFaceUrl: string;
+  backendPhotoUrl?: string | null;
 }
 
 function getTodayDateString(): string {
@@ -91,6 +96,25 @@ function getNowTimeString(): string {
   return [now.getHours(), now.getMinutes(), now.getSeconds()]
     .map((n) => String(n).padStart(2, '0'))
     .join(':');
+}
+
+function captureFullFrameFromVideo(
+  video: HTMLVideoElement,
+  maxWidth = 640,
+  quality = 0.82
+): string | null {
+  if (!video || !video.videoWidth || !video.videoHeight) return null;
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  const scale = vw > maxWidth ? maxWidth / vw : 1;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(vw * scale));
+  canvas.height = Math.max(1, Math.round(vh * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  // Unmirrored full frame so orientation matches backend reference photos
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', quality);
 }
 
 function getStatusBadgeClass(status: AttendanceStatus): string {
@@ -126,17 +150,23 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
   const [allRecords, setAllRecords] = useState<AttendanceRecord[]>(() => loadAllAttendanceRecords());
   const [roster, setRoster] = useState<StudentRosterItem[]>(() => loadStudentRoster());
 
-  const studentPool = useMemo<TrackedStudentSlot[]>(() => {
-    const pool: TrackedStudentSlot[] = [
-      { id: studentId, fullName: studentName, className: classNameLabel },
-    ];
-    for (const s of roster) {
-      if (s.status === 'Aktif' && !pool.some((p) => p.id === s.id)) {
-        pool.push({ id: s.id, fullName: s.fullName, className: s.className });
-      }
-    }
-    return pool;
-  }, [roster, studentId, studentName, classNameLabel]);
+  const enrolledCandidates = useMemo<EnrolledCandidate[]>(() => {
+    return roster
+      .filter((s) => s.status === 'Aktif' && typeof s.facePhotoUrl === 'string' && s.facePhotoUrl.trim().length > 0)
+      .map((s) => ({
+        id: s.id,
+        nis: s.nis,
+        fullName: s.fullName,
+        className: s.className,
+        photoDataUrl: s.facePhotoUrl!,
+      }))
+      .slice(0, 12);
+  }, [roster]);
+
+  const totalEnrolledCount = useMemo(
+    () => roster.filter((s) => s.status === 'Aktif' && Boolean(s.facePhotoUrl)).length,
+    [roster]
+  );
 
   const studentRecords = useMemo(
     () => allRecords.filter((r) => r.studentId === studentId),
@@ -170,6 +200,11 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
   const [lockProgress, setLockProgress] = useState(0);
   const [recentCrops, setRecentCrops] = useState<AutoCroppedEntry[]>([]);
 
+  const enrolledCandidatesRef = useRef<EnrolledCandidate[]>(enrolledCandidates);
+  const matchingInFlightRef = useRef<Set<number>>(new Set());
+  const soundEnabledRef = useRef<boolean>(soundEnabled);
+  const [aiServerReady, setAiServerReady] = useState<boolean | null>(null);
+
   // Mode Pengajuan Izin / Sakit
   const [leaveStatus, setLeaveStatus] = useState<'Sakit' | 'Izin'>('Sakit');
   const [leaveNote, setLeaveNote] = useState('');
@@ -186,6 +221,31 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
   useEffect(() => {
     allRecordsRef.current = allRecords;
   }, [allRecords]);
+
+  useEffect(() => {
+    enrolledCandidatesRef.current = enrolledCandidates;
+  }, [enrolledCandidates]);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    const syncRoster = () => setRoster(loadStudentRoster());
+    window.addEventListener('storage', syncRoster);
+    return () => window.removeEventListener('storage', syncRoster);
+  }, []);
+
+  useEffect(() => {
+    fetch('/api/sia/ai-status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && typeof data.aiReady === 'boolean') {
+          setAiServerReady(data.aiReady);
+        }
+      })
+      .catch(() => setAiServerReady(null));
+  }, []);
 
   const selectedRecap = useMemo<MonthlyAttendanceRecap>(() => {
     return (
@@ -259,13 +319,16 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
     setCameraActive(false);
   };
 
-  // Simpan presensi otomatis 1x di awal hari per siswa dari crop wajah video live (tanpa delay)
-  const autoSaveStudentAttendance = (
-    target: TrackedStudentSlot,
+  // Simpan presensi otomatis 1x di awal hari per siswa setelah wajah cocok dengan foto backend
+  const autoSaveMatchedAttendance = (
+    target: EnrolledCandidate,
     croppedFaceUrl: string,
-    analysis: LiveFaceAnalysis
+    confidence: number,
+    summaryText: string,
+    serverDate?: string,
+    serverTime?: string
   ): AutoCroppedEntry | null => {
-    const today = getTodayDateString();
+    const today = serverDate || getTodayDateString();
     if (
       allRecordsRef.current.some(
         (item) => item.studentId === target.id && item.attendanceDate === today
@@ -275,14 +338,15 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
     }
 
     const month = today.slice(0, 7);
-    const nowTime = getNowTimeString();
+    const nowTime = serverTime || getNowTimeString();
     const status: AttendanceStatus = nowTime > '07:00:00' ? 'Terlambat' : 'Hadir';
     const isLate = status === 'Terlambat';
-    const qualityScore = Math.round(
-      Math.max(85, Math.min(99, analysis.sharpness * 0.35 + analysis.stability * 0.65)) * 10
-    ) / 10;
+    const safeConfidence = Math.round(Math.max(0, Math.min(100, confidence)) * 10) / 10;
 
-    const summary = `Auto Video Multi-Wajah • ${target.fullName} (${target.className})`;
+    const summary =
+      summaryText ||
+      `Cocok 1:1 foto backend • ${target.fullName} (${target.className}) — ${safeConfidence.toFixed(1)}%`;
+
     const newRecord: AttendanceRecord = {
       id: `att-${target.id}-${today}`,
       studentId: target.id,
@@ -292,18 +356,17 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
       status,
       attendanceMethod: 'Kamera AI',
       aiVerified: true,
-      aiConfidence: qualityScore,
+      aiConfidence: safeConfidence,
       aiSummary: summary,
       snapshotDataUrl: croppedFaceUrl,
       location: 'Kampus SMK YAPEK Gombong',
-      notes: `Auto Video Multi-Wajah (1 dtk) • ${
+      notes: `Pencocokan AI vs Foto Backend (${safeConfidence.toFixed(1)}%) • ${
         isLate
           ? `Melewati 07:00 WIB (${nowTime.slice(0, 5)} WIB)`
           : `Tepat waktu (${nowTime.slice(0, 5)} WIB)`
       }`,
     };
 
-    // Perbarui ref secara sinkron agar beberapa wajah di frame yang sama tidak bentrok/duplikat
     allRecordsRef.current = [newRecord, ...allRecordsRef.current].sort((a, b) =>
       b.attendanceDate.localeCompare(a.attendanceDate)
     );
@@ -327,15 +390,119 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
       attendanceDate: today,
       timeWib: nowTime,
       status,
-      confidence: qualityScore,
+      confidence: safeConfidence,
       croppedFaceUrl,
+      backendPhotoUrl: target.photoDataUrl,
     };
 
     setRecentCrops((prev) => [entry, ...prev.filter((e) => e.studentId !== target.id)].slice(0, 12));
     return entry;
   };
 
-  // Loop deteksi multi-wajah real-time pada video live (kunci tepat 1 detik per wajah, tanpa delay cooldown)
+  // Cocokkan potongan wajah live (tidak di-mirror) terhadap foto referensi backend via AI server
+  const verifyTrackAgainstBackend = async (
+    track: FaceTrack,
+    croppedFaceUrl: string
+  ): Promise<void> => {
+    const candidates = enrolledCandidatesRef.current;
+    if (candidates.length === 0) {
+      track.matchStatus = 'unmatched';
+      track.unmatchedMessage = 'Belum ada foto backend terdaftar';
+      track.retryAfter = Date.now() + 3000;
+      return;
+    }
+
+    track.matchStatus = 'matching';
+    matchingInFlightRef.current.add(track.trackId);
+
+    try {
+      const response = await fetch('/api/sia/detect-face-match', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'match',
+          autoMode: true,
+          probeImageDataUrl: croppedFaceUrl,
+          candidates: candidates.map((c) => ({
+            id: c.id,
+            nis: c.nis,
+            fullName: c.fullName,
+            className: c.className,
+            photoDataUrl: c.photoDataUrl,
+          })),
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok || !payload?.success || !payload.result) {
+        track.matchStatus = 'unmatched';
+        track.unmatchedMessage = payload?.error || 'Verifikasi AI gagal';
+        track.retryAfter = Date.now() + 3000;
+        if (soundEnabledRef.current) playCaptureChime('warn');
+        setNotice({
+          type: 'error',
+          text: payload?.error || 'Gagal mencocokkan wajah dengan foto backend.',
+        });
+        return;
+      }
+
+      const res = payload.result;
+      if (res.matched && res.matchedStudentId) {
+        const matchedCandidate = candidates.find((c) => c.id === res.matchedStudentId);
+        if (!matchedCandidate) {
+          track.matchStatus = 'unmatched';
+          track.unmatchedMessage = 'ID siswa tidak ditemukan di daftar';
+          track.retryAfter = Date.now() + 2500;
+          return;
+        }
+
+        track.matchStatus = 'matched';
+        track.student = matchedCandidate;
+        track.confidence = Number(res.confidence) || 0;
+        track.unmatchedMessage = undefined;
+
+        const saved = autoSaveMatchedAttendance(
+          matchedCandidate,
+          croppedFaceUrl,
+          track.confidence,
+          res.summary,
+          res.serverDateWib,
+          res.serverTimeWib
+        );
+        if (saved) {
+          if (soundEnabledRef.current) playCaptureChime('success');
+          setNotice({
+            type: 'success',
+            text: `Wajah cocok dengan foto backend: ${saved.studentName} (${saved.className}) • Skor ${saved.confidence.toFixed(1)}% • Tersimpan pukul ${saved.timeWib.slice(0, 5)} WIB.`,
+          });
+        } else {
+          const today = res.serverDateWib || getTodayDateString();
+          const existing = allRecordsRef.current.find(
+            (r) => r.studentId === matchedCandidate.id && r.attendanceDate === today
+          );
+          setNotice({
+            type: 'success',
+            text: `Deteksi nama: ${matchedCandidate.fullName} (${matchedCandidate.className}) — cocok ${track.confidence.toFixed(1)}% • sudah direkap 1x hari ini (${existing?.status || 'Hadir'}), data tidak disimpan ulang.`,
+          });
+        }
+      } else {
+        track.matchStatus = 'unmatched';
+        track.student = null;
+        track.confidence = Number(res.confidence) || null;
+        track.unmatchedMessage = res.summary || 'Wajah tidak cocok dengan foto backend';
+        track.retryAfter = Date.now() + 2500;
+        if (soundEnabledRef.current) playCaptureChime('warn');
+      }
+    } catch {
+      track.matchStatus = 'unmatched';
+      track.unmatchedMessage = 'Koneksi server AI gagal';
+      track.retryAfter = Date.now() + 3000;
+      if (soundEnabledRef.current) playCaptureChime('warn');
+    } finally {
+      matchingInFlightRef.current.delete(track.trackId);
+    }
+  };
+
+  // Loop deteksi multi-wajah real-time pada video live (mencocokkan ketat terhadap foto backend)
   useEffect(() => {
     if (!cameraActive) {
       if (overlayCanvasRef.current) {
@@ -343,6 +510,7 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
         ctx?.clearRect(0, 0, overlayCanvasRef.current.width, overlayCanvasRef.current.height);
       }
       tracksRef.current = [];
+      matchingInFlightRef.current.clear();
       setLockProgress(0);
       return;
     }
@@ -354,7 +522,7 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
 
     let cancelled = false;
     let timerId: number | undefined;
-    const LOCK_DURATION_MS = 1000; // tepat 1 detik tanpa delay tambahan
+    const LOCK_DURATION_MS = 1000; // kunci tepat 1 detik per wajah lalu cocokkan ke foto backend
 
     const tick = async () => {
       if (cancelled) return;
@@ -380,6 +548,7 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
 
       const now = Date.now();
       const today = getTodayDateString();
+      const candidatesCount = enrolledCandidatesRef.current.length;
       const faces =
         analysis.detectedFaces && analysis.detectedFaces.length > 0
           ? analysis.detectedFaces
@@ -387,13 +556,11 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
             ? [{ boundingBox: analysis.boundingBox, centered: analysis.centered, ready: analysis.readyForCapture }]
             : [];
 
-      // Bersihkan track lama yang tidak terlihat > 900ms
-      tracksRef.current = tracksRef.current.filter((t) => now - t.lastSeen < 900);
+      // Bersihkan track lama yang tidak terlihat > 1100ms
+      tracksRef.current = tracksRef.current.filter((t) => now - t.lastSeen < 1100);
 
       const usedTrackIds = new Set<number>();
-      const usedStudentIds = new Set<string>();
       const drawItems: MultiFaceDrawItem[] = [];
-      const savedThisTick: AutoCroppedEntry[] = [];
       let maxLockProgress = 0;
 
       // Pass 1: pasangkan setiap wajah ke track terdekat yang masih aktif
@@ -415,7 +582,6 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
 
         if (bestTrack) {
           usedTrackIds.add(bestTrack.trackId);
-          usedStudentIds.add(bestTrack.student.id);
           bestTrack.cx = cx;
           bestTrack.cy = cy;
           bestTrack.lastSeen = now;
@@ -423,7 +589,7 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
         return bestTrack;
       });
 
-      // Pass 2: buat track baru untuk wajah yang baru masuk bingkai
+      // Pass 2: buat track baru atau perbarui status pencocokan backend
       for (let i = 0; i < faces.length; i++) {
         const face = faces[i];
         let track = matchedTracks[i];
@@ -431,37 +597,43 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
         if (!track) {
           const cx = face.boundingBox.x + face.boundingBox.width / 2;
           const cy = face.boundingBox.y + face.boundingBox.height / 2;
-
-          // Pilih siswa aktif yang belum dipakai oleh wajah lain di frame saat ini
-          const nextStudent =
-            studentPool.find((s) => !usedStudentIds.has(s.id)) ||
-            studentPool[i % studentPool.length] || {
-              id: studentId,
-              fullName: studentName,
-              className: classNameLabel,
-            };
-
           track = {
             trackId: nextTrackIdRef.current++,
             cx,
             cy,
-            student: nextStudent,
+            matchStatus: 'scanning',
+            student: null,
+            confidence: null,
             lockStart: null,
+            retryAfter: 0,
             lastSeen: now,
           };
           tracksRef.current.push(track);
           usedTrackIds.add(track.trackId);
-          usedStudentIds.add(nextStudent.id);
         }
 
-        const existingToday = allRecordsRef.current.find(
-          (r) => r.studentId === track!.student.id && r.attendanceDate === today
-        );
-
-        // Jika sudah direkap 1x hari ini: hanya tampilkan nama saja tanpa crop / tanpa simpan ulang
-        if (existingToday) {
+        // Belum ada foto referensi di backend: jangan pernah menebak nama siswa
+        if (candidatesCount === 0) {
           track.lockStart = null;
-          const timeLabel = existingToday.checkInTime
+          drawItems.push({
+            boundingBox: face.boundingBox,
+            progress: 0,
+            label: {
+              title: 'Belum ada foto backend',
+              subtitle: 'Daftar wajah di Admin → Presensi',
+              tone: 'warn',
+            },
+          });
+          continue;
+        }
+
+        // Sudah cocok dengan foto backend
+        if (track.matchStatus === 'matched' && track.student) {
+          const existingToday = allRecordsRef.current.find(
+            (r) => r.studentId === track!.student!.id && r.attendanceDate === today
+          );
+          const scoreLabel = track.confidence !== null ? ` • ${track.confidence.toFixed(0)}%` : '';
+          const timeLabel = existingToday?.checkInTime
             ? ` ${existingToday.checkInTime.slice(0, 5)} WIB`
             : '';
           drawItems.push({
@@ -469,14 +641,45 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
             progress: 1,
             label: {
               title: track.student.fullName,
-              subtitle: `Sudah direkap • ${existingToday.status}${timeLabel}`,
+              subtitle: existingToday
+                ? `Sudah direkap • ${existingToday.status}${timeLabel}${scoreLabel}`
+                : `Cocok foto backend${scoreLabel}`,
               tone: 'matched',
             },
           });
           continue;
         }
 
-        // Belum direkap hari ini: kunci tepat 1 detik tanpa delay cooldown
+        // Sedang dibandingkan oleh AI server terhadap foto backend
+        if (track.matchStatus === 'matching' || matchingInFlightRef.current.has(track.trackId)) {
+          drawItems.push({
+            boundingBox: face.boundingBox,
+            progress: 1,
+            label: {
+              title: 'Mencocokkan wajah...',
+              subtitle: `Bandingkan vs ${candidatesCount} foto backend`,
+              tone: 'locking',
+            },
+          });
+          continue;
+        }
+
+        // Sedang masa jeda singkat setelah wajah tidak cocok
+        if (track.matchStatus === 'unmatched' && now < track.retryAfter) {
+          const waitSec = Math.max(1, Math.ceil((track.retryAfter - now) / 1000));
+          drawItems.push({
+            boundingBox: face.boundingBox,
+            progress: 0,
+            label: {
+              title: 'Tidak cocok / belum terdaftar',
+              subtitle: `Coba ulang dalam ${waitSec} dtk`,
+              tone: 'warn',
+            },
+          });
+          continue;
+        }
+
+        // Kunci tepat 1 detik lalu ambil frame penuh tanpa crop & tanpa mirror untuk dicocokkan ke foto backend
         if (face.ready) {
           if (track.lockStart === null) {
             track.lockStart = now;
@@ -485,30 +688,22 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
           if (progress > maxLockProgress) maxLockProgress = progress;
 
           if (progress >= 1) {
-            const croppedFaceUrl = cropFaceFromVideo(video, face.boundingBox, {
-              paddingX: 0.28,
-              paddingY: 0.34,
-              outputSize: 256,
-              quality: 0.85,
-              mirrored: true,
-            });
+            // Frame penuh tanpa crop & non-mirror agar orientasi kiri-kanan identik dengan foto referensi backend
+            const frameDataUrl = captureFullFrameFromVideo(video, 640, 0.82);
             track.lockStart = null;
 
-            if (croppedFaceUrl) {
-              const saved = autoSaveStudentAttendance(track.student, croppedFaceUrl, analysis);
-              if (saved) {
-                savedThisTick.push(saved);
-                drawItems.push({
-                  boundingBox: face.boundingBox,
-                  progress: 1,
-                  label: {
-                    title: saved.studentName,
-                    subtitle: `Tersimpan • ${saved.status} ${saved.timeWib.slice(0, 5)} WIB`,
-                    tone: 'matched',
-                  },
-                });
-                continue;
-              }
+            if (frameDataUrl) {
+              void verifyTrackAgainstBackend(track, frameDataUrl);
+              drawItems.push({
+                boundingBox: face.boundingBox,
+                progress: 1,
+                label: {
+                  title: 'Mencocokkan wajah...',
+                  subtitle: `Bandingkan vs ${candidatesCount} foto backend`,
+                  tone: 'locking',
+                },
+              });
+              continue;
             }
           }
 
@@ -516,8 +711,8 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
             boundingBox: face.boundingBox,
             progress,
             label: {
-              title: track.student.fullName,
-              subtitle: `Simpan otomatis 1 dtk • ${Math.round(progress * 100)}%`,
+              title: 'Mengunci wajah...',
+              subtitle: `Verifikasi foto backend • ${Math.round(progress * 100)}%`,
               tone: 'locking',
             },
           });
@@ -527,11 +722,11 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
             boundingBox: face.boundingBox,
             progress: 0,
             label: {
-              title: track.student.fullName,
+              title: 'Memindai wajah...',
               subtitle:
                 analysis.lightingQuality === 'Kurang'
-                  ? 'Perbaiki cahaya'
-                  : track.student.className,
+                  ? 'Perbaiki cahaya wajah'
+                  : 'Tahan 1 detik menghadap depan',
               tone: 'idle',
             },
           });
@@ -540,28 +735,19 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
 
       setLockProgress(maxLockProgress);
 
-      if (savedThisTick.length > 0) {
-        if (soundEnabled) playCaptureChime('success');
-        const names = savedThisTick.map((s) => `${s.studentName} (${s.timeWib.slice(0, 5)} WIB)`).join(', ');
-        setNotice({
-          type: 'success',
-          text: `Presensi otomatis 1 detik tersimpan untuk ${savedThisTick.length} siswa: ${names}. Deteksi ulang hari ini hanya menampilkan nama tanpa menyimpan ulang.`,
-        });
-      }
-
       if (overlay) {
         drawMultiFaceOverlay(overlay, drawItems, true);
       }
 
-      timerId = window.setTimeout(tick, 110);
+      timerId = window.setTimeout(tick, 130);
     };
 
-    timerId = window.setTimeout(tick, 160);
+    timerId = window.setTimeout(tick, 180);
     return () => {
       cancelled = true;
       if (timerId !== undefined) window.clearTimeout(timerId);
     };
-  }, [cameraActive, soundEnabled, studentPool, studentId, studentName, classNameLabel]);
+  }, [cameraActive]);
 
   const startCamera = async () => {
     setCameraError(null);
@@ -705,7 +891,7 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
                   </span>
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Mendeteksi beberapa wajah siswa sekaligus dari video live — otomatis crop wajah &amp; rekap 1x dalam 1 detik tanpa delay (batas 07:00 WIB).
+                  Mendeteksi beberapa wajah siswa sekaligus dari video live — tangkapan frame penuh (tanpa crop) &amp; rekap 1x dalam 1 detik (batas 07:00 WIB).
                 </p>
               </div>
             </div>
@@ -725,14 +911,15 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
             )}
           </div>
 
-          {/* Info Multi-Wajah & Kontrol Suara */}
+          {/* Info Pencocokan Ketat vs Foto Backend & Kontrol Suara */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 text-xs">
             <div className="flex flex-wrap items-center gap-2 text-slate-700 dark:text-slate-200">
-              <Crop className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-              <span className="font-bold">Multi-Wajah (1 detik tanpa delay)</span>
+              <Camera className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+              <span className="font-bold">Cocokkan 1:1 Frame Penuh vs Foto Backend</span>
               <span className="text-slate-400">•</span>
               <span className="font-semibold text-slate-500 dark:text-slate-400">
-                {studentPool.length} siswa aktif siap terdeteksi
+                {enrolledCandidates.length} foto wajah backend siap dicocokkan
+                {totalEnrolledCount > 12 ? ` (dari ${totalEnrolledCount} tersimpan)` : ''}
               </span>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
                 Rekap 1x / Siswa
@@ -749,6 +936,24 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
               <span>{soundEnabled ? 'Suara Aktif' : 'Senyap'}</span>
             </button>
           </div>
+
+          {enrolledCandidates.length === 0 && (
+            <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5 text-amber-600" />
+              <span>
+                Belum ada foto referensi wajah di Backend Admin. Daftarkan wajah siswa terlebih dahulu di menu <strong>Admin CMS → Presensi → Deteksi AI Wajah → Daftar Foto Wajah Siswa</strong> agar pencocokan akurat dan tidak salah orang.
+              </span>
+            </div>
+          )}
+
+          {aiServerReady === false && (
+            <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+              <span>
+                Layanan AI pencocokan wajah di server belum aktif (<code>GEMINI_API_KEY</code> belum diatur). Sistem tidak akan mencatat nama acak untuk mencegah salah presensi.
+              </span>
+            </div>
+          )}
 
           <div className="relative rounded-2xl overflow-hidden bg-slate-950 aspect-video border border-slate-200 dark:border-slate-800 flex items-center justify-center">
             {cameraActive ? (
@@ -816,7 +1021,7 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
                 <VideoOff className="w-10 h-10 mx-auto text-slate-500" />
                 <p className="text-sm font-bold text-white">Video Presensi Belum Aktif</p>
                 <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                  Klik <strong>Mulai Video Presensi</strong> — kamera langsung memindai wajah, otomatis melakukan <em>crop</em> foto wajah, dan menyimpan presensi secara instan.
+                  Klik <strong>Mulai Video Presensi</strong> — kamera langsung memindai wajah dalam frame penuh (tanpa <em>crop</em>) dan mencocokkannya dengan foto backend secara otomatis.
                 </p>
               </div>
             )}
@@ -851,20 +1056,20 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
             </div>
           )}
 
-          {/* Galeri Ringkas Hasil Crop Wajah Otomatis */}
+          {/* Galeri Ringkas Hasil Tangkapan Frame Penuh & Perbandingan Foto Backend */}
           {(recentCrops.length > 0 || todayRecord?.snapshotDataUrl) && (
             <div className="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-bold text-emerald-900 dark:text-emerald-200">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                  <span>Hasil Crop Wajah Otomatis Tersimpan</span>
+                  <span>Hasil Tangkapan Kamera Cocok Foto Backend</span>
                 </div>
                 <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
-                  Tanpa perlu verifikasi manual
+                  Frame Penuh vs Foto Referensi
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {(recentCrops.length > 0
                   ? recentCrops
                   : todayRecord?.snapshotDataUrl
@@ -879,6 +1084,8 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
                           status: todayRecord.status,
                           confidence: todayRecord.aiConfidence ?? 95,
                           croppedFaceUrl: todayRecord.snapshotDataUrl,
+                          backendPhotoUrl:
+                            roster.find((s) => s.id === studentId)?.facePhotoUrl || null,
                         },
                       ]
                     : []
@@ -887,11 +1094,22 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
                     key={item.id}
                     className="flex items-center gap-3 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-emerald-200/80 dark:border-emerald-800/80"
                   >
-                    <img
-                      src={safeImageSrc(item.croppedFaceUrl)}
-                      alt={`Crop wajah ${item.studentName}`}
-                      className="w-16 h-16 rounded-xl object-cover border-2 border-emerald-400 flex-shrink-0"
-                    />
+                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                      <img
+                        src={safeImageSrc(item.croppedFaceUrl)}
+                        alt={`Foto live ${item.studentName}`}
+                        title="Tangkapan kamera penuh (tanpa crop, non-mirror)"
+                        className="w-16 h-12 rounded-xl object-cover border-2 border-emerald-400"
+                      />
+                      {item.backendPhotoUrl && (
+                        <img
+                          src={safeImageSrc(item.backendPhotoUrl)}
+                          alt={`Foto backend ${item.studentName}`}
+                          title="Foto referensi backend"
+                          className="w-14 h-14 rounded-xl object-cover border-2 border-[#0F4374]"
+                        />
+                      )}
+                    </div>
                     <div className="min-w-0 flex-1 space-y-0.5 text-xs">
                       <div className="font-extrabold text-slate-900 dark:text-white truncate">
                         {item.studentName}
@@ -908,7 +1126,7 @@ export const AICameraAttendancePanel: React.FC<AICameraAttendancePanelProps> = (
                           {item.status} {item.timeWib.slice(0, 5)} WIB
                         </span>
                         <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
-                          {item.confidence.toFixed(1)}%
+                          Cocok {item.confidence.toFixed(1)}%
                         </span>
                       </div>
                     </div>

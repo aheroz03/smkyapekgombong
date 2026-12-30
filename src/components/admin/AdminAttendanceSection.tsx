@@ -34,6 +34,7 @@ import {
   saveAllAttendanceRecords,
   loadStudentRoster,
   saveStudentRoster,
+  saveStudentRosterWithStatus,
   loadPromotionHistory,
   savePromotionHistory,
   computeClassRecaps,
@@ -1329,9 +1330,11 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
           students={students}
           records={records}
           onUpdateStudent={(studentId, patch) => {
-            setStudents((prev) =>
-              prev.map((s) => (s.id === studentId ? { ...s, ...patch } : s))
-            );
+            setStudents((prev) => {
+              const next = prev.map((s) => (s.id === studentId ? { ...s, ...patch } : s));
+              saveStudentRosterWithStatus(next);
+              return next;
+            });
             setSelectedStudent((prev) =>
               prev && prev.id === studentId ? { ...prev, ...patch } : prev
             );
