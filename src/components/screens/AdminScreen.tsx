@@ -687,10 +687,10 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
               <button
                 onClick={onOpenPhpDownload}
                 className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition active:scale-95 border border-emerald-400/40"
-                title="Download Source Code PHP Native & MySQL (.zip)"
+                title="Download Source Code Laravel 11 & PHP Native (.zip)"
               >
                 <Download className="w-3.5 h-3.5 text-amber-300" />
-                <span>Download PHP (.zip)</span>
+                <span>Laravel / PHP (.zip)</span>
               </button>
             )}
 

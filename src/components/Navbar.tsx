@@ -88,10 +88,10 @@ export const Navbar: React.FC<NavbarProps> = ({
               <button
                 onClick={onOpenPhpDownload}
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold transition-all text-[11px] border border-emerald-400/50 shadow-sm active:scale-95"
-                title="Download Source Code PHP & MySQL (.zip)"
+                title="Download Source Code Laravel 11 & PHP Native (.zip)"
               >
                 <Download className="w-3.5 h-3.5 text-amber-300" />
-                <span>Download PHP (.zip)</span>
+                <span>Laravel / PHP (.zip)</span>
               </button>
             )}
 

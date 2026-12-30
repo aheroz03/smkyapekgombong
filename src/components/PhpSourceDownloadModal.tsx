@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import JSZip from 'jszip';
 import { PHP_PROJECT_FILES, PhpFileItem } from '../data/phpSourceFiles';
+import { LARAVEL_PROJECT_FILES } from '../data/laravelSourceFiles';
 import {
   BundledAssetItem,
   BundledAssetKind,
@@ -42,6 +43,7 @@ interface PhpSourceDownloadModalProps {
 }
 
 type ExplorerFilter = 'all' | 'code' | 'design' | 'data' | 'media';
+type SourceStack = 'laravel' | 'php';
 
 const ASSET_KIND_BADGE: Record<BundledAssetKind, { label: string; className: string }> = {
   logo: { label: 'LOGO', className: 'bg-blue-500/15 text-blue-600 dark:text-blue-300' },
@@ -71,7 +73,8 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
   isDarkMode,
   mediaState,
 }) => {
-  const [selectedFile, setSelectedFile] = useState<PhpFileItem | null>(PHP_PROJECT_FILES[0]);
+  const [selectedStack, setSelectedStack] = useState<SourceStack>('laravel');
+  const [selectedFile, setSelectedFile] = useState<PhpFileItem | null>(LARAVEL_PROJECT_FILES[0]);
   const [selectedAsset, setSelectedAsset] = useState<BundledAssetItem | null>(null);
   const [explorerFilter, setExplorerFilter] = useState<ExplorerFilter>('all');
   const [assetViewMode, setAssetViewMode] = useState<'preview' | 'code'>('preview');
@@ -109,7 +112,9 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
 
   if (!isOpen) return null;
 
-  const totalBundleCount = PHP_PROJECT_FILES.length + bundledAssets.length;
+  const isLaravel = selectedStack === 'laravel';
+  const activeProjectFiles = isLaravel ? LARAVEL_PROJECT_FILES : PHP_PROJECT_FILES;
+  const totalBundleCount = activeProjectFiles.length + bundledAssets.length;
   const showCodeList = explorerFilter === 'all' || explorerFilter === 'code';
   const filteredAssets = bundledAssets.filter((a) => {
     if (explorerFilter === 'all') return true;
@@ -123,6 +128,15 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
     return a.kind === 'upload' || a.kind === 'attachment' || a.kind === 'external';
   });
   const showMediaList = explorerFilter !== 'code' && filteredAssets.length > 0;
+
+  const handleSwitchStack = (stack: SourceStack) => {
+    setSelectedStack(stack);
+    const nextFiles = stack === 'laravel' ? LARAVEL_PROJECT_FILES : PHP_PROJECT_FILES;
+    setSelectedFile(nextFiles[0] || null);
+    setSelectedAsset(null);
+    setCopied(false);
+    setDownloadSuccess(false);
+  };
 
   const handleSelectCodeFile = (file: PhpFileItem) => {
     setSelectedFile(file);
@@ -146,25 +160,31 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
       const isFull = mode === 'full';
       setZipProgress(
         isFull
-          ? 'Menyiapkan kode PHP, SQL & struktur paket...'
+          ? isLaravel
+            ? 'Menyiapkan proyek lengkap Laravel 11, migrasi, Blade & JS multi-wajah...'
+            : 'Menyiapkan kode PHP, SQL & struktur paket...'
           : 'Menyiapkan rekap aset, ornamen, ikon, gambar & data...'
       );
 
       const freshAssets = collectBundledAssets(mediaState);
       const zip = new JSZip();
       const folderName = isFull
-        ? 'smk-yapek-gombong-lengkap'
+        ? isLaravel
+          ? 'smk-yapek-gombong-laravel-11'
+          : 'smk-yapek-gombong-lengkap'
         : 'smk-yapek-gombong-aset-data';
       const rootFolder = zip.folder(folderName) || zip;
 
       if (isFull) {
-        PHP_PROJECT_FILES.forEach((file) => {
+        activeProjectFiles.forEach((file) => {
           rootFolder.file(file.path, file.content);
         });
       }
 
+      // Pada paket full Laravel 11, aset statis & upload diletakkan di public/ agar asset(...) langsung bekerja.
+      const assetsTargetFolder = isFull && isLaravel ? rootFolder.folder('public') || rootFolder : rootFolder;
       const stats = await addAssetsToZip(
-        rootFolder,
+        assetsTargetFolder,
         freshAssets,
         includeExternalImages,
         (label, current, total) => {
@@ -175,14 +195,14 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
       setZipProgress('Mengompres arsip .ZIP...');
       const content = await zip.generateAsync({ type: 'blob' });
       const dateStamp = new Date().toISOString().split('T')[0];
-      triggerBlobDownload(
-        content,
-        isFull
-          ? `smk-yapek-gombong-lengkap-${dateStamp}.zip`
-          : `smk-yapek-gombong-aset-data-${dateStamp}.zip`
-      );
+      const zipFilename = isFull
+        ? isLaravel
+          ? `smk-yapek-gombong-laravel-11-${dateStamp}.zip`
+          : `smk-yapek-gombong-lengkap-${dateStamp}.zip`
+        : `smk-yapek-gombong-aset-data-${dateStamp}.zip`;
+      triggerBlobDownload(content, zipFilename);
 
-      setLastZipLabel(isFull ? 'ZIP lengkap' : 'ZIP aset & data');
+      setLastZipLabel(isFull ? (isLaravel ? 'ZIP Laravel 11' : 'ZIP PHP lengkap') : 'ZIP aset & data');
       setZipStats(stats);
       setDownloadSuccess(true);
     } catch (err) {
@@ -295,17 +315,57 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
           <div className="space-y-1">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-400 text-slate-950 uppercase">
-                Rekap Lengkap (.ZIP)
+                {isLaravel ? 'Laravel 11 (.ZIP)' : 'PHP Native (.ZIP)'}
               </span>
-              <span className="text-xs text-blue-200">PHP • MySQL • Ornamen • Ikon • Data</span>
+              <span className="text-xs text-blue-200">
+                {isLaravel
+                  ? 'MVC • Eloquent • Blade • Presensi AI Multi-Wajah'
+                  : 'PHP • MySQL • Ornamen • Ikon • Data'}
+              </span>
             </div>
             <h2 className="text-xl sm:text-2xl font-black flex items-center gap-2">
               <FolderArchive className="w-6 h-6 text-amber-300" />
-              <span>Rekap &amp; Download Semua File, Aset &amp; Data</span>
+              <span>
+                {isLaravel
+                  ? 'Source Code Lengkap Laravel 11 & Aset'
+                  : 'Rekap & Download Semua File, Aset & Data'}
+              </span>
             </h2>
             <p className="text-xs text-blue-100 max-w-2xl">
-              Bundel lengkap kode sumber PHP Native, basis data MySQL (<code>data/database_mysql_xampp.sql</code>), JSON &amp; template CSV (<code>data/</code>), logo &amp; ikon (<code>assets/icons/</code>), ornamen vektor (<code>assets/ornaments/</code>), serta seluruh gambar, foto wajah AI &amp; lampiran (<code>uploads/</code>).
+              {isLaravel ? (
+                <>
+                  Proyek lengkap <strong>Laravel 11</strong> (<code>routes/</code>, <code>app/Models/</code>, <code>app/Http/Controllers/</code>, <code>database/migrations/</code>, <code>resources/views/</code>, command WA 08.00 WIB, dan <code>public/js/auto-face-detector.js</code> multi-wajah 1 detik 1x/hari). Semua aset ikut dibundel ke <code>public/</code>.
+                </>
+              ) : (
+                <>
+                  Bundel lengkap kode sumber PHP Native, basis data MySQL (<code>data/database_mysql_xampp.sql</code>), JSON &amp; template CSV (<code>data/</code>), logo &amp; ikon (<code>assets/icons/</code>), ornamen vektor (<code>assets/ornaments/</code>), serta seluruh gambar, foto wajah AI &amp; lampiran (<code>uploads/</code>).
+                </>
+              )}
             </p>
+            <div className="inline-flex items-center gap-1 p-1 mt-2 rounded-xl bg-white/10 border border-white/20 text-[11px] font-bold">
+              <button
+                type="button"
+                onClick={() => handleSwitchStack('laravel')}
+                className={`px-3 py-1 rounded-lg transition-all ${
+                  isLaravel
+                    ? 'bg-amber-400 text-slate-950 shadow-sm'
+                    : 'text-blue-100 hover:bg-white/10'
+                }`}
+              >
+                Laravel 11 ({LARAVEL_PROJECT_FILES.length} berkas)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchStack('php')}
+                className={`px-3 py-1 rounded-lg transition-all ${
+                  !isLaravel
+                    ? 'bg-amber-400 text-slate-950 shadow-sm'
+                    : 'text-blue-100 hover:bg-white/10'
+                }`}
+              >
+                PHP Native ({PHP_PROJECT_FILES.length} berkas)
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 self-end sm:self-auto justify-end">
@@ -332,7 +392,7 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
               ) : (
                 <>
                   <Download className="w-4 h-4" />
-                  <span>Full Proyek (.ZIP)</span>
+                  <span>{isLaravel ? 'Full Laravel (.ZIP)' : 'Full PHP (.ZIP)'}</span>
                 </>
               )}
             </button>
@@ -380,7 +440,7 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
               {lastZipLabel} berhasil diunduh!
             </span>
             <span className="font-medium">
-              {lastZipLabel === 'ZIP lengkap' ? `${PHP_PROJECT_FILES.length} kode/SQL • ` : ''}
+              {lastZipLabel !== 'ZIP aset & data' ? `${activeProjectFiles.length} kode/SQL • ` : ''}
               {zipStats.logosAndIcons} logo/ikon • {zipStats.ornaments} ornamen •{' '}
               {zipStats.dataFiles} data/template • {zipStats.uploadedFiles} file upload •{' '}
               {zipStats.attachments} lampiran • {zipStats.externalFetched} URL terunduh
@@ -398,7 +458,7 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
               {(
                 [
                   { id: 'all', label: `Semua (${totalBundleCount})` },
-                  { id: 'code', label: `Kode (${PHP_PROJECT_FILES.length})` },
+                  { id: 'code', label: `Kode (${activeProjectFiles.length})` },
                   { id: 'design', label: `Aset (${mediaSummary.logosAndIcons + mediaSummary.ornaments})` },
                   { id: 'data', label: `Data (${mediaSummary.dataFiles + 1})` },
                   { id: 'media', label: `Upload (${mediaSummary.uploaded + mediaSummary.attachments + mediaSummary.external})` },
@@ -446,10 +506,14 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
             {showCodeList && (
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400 px-1 pt-1">
-                  <span>KODE PHP &amp; SQL ({PHP_PROJECT_FILES.length})</span>
-                  <span className="text-[10px]">PHP 7.4 / 8.0+</span>
+                  <span>
+                    {isLaravel
+                      ? `KODE LARAVEL 11 (${activeProjectFiles.length})`
+                      : `KODE PHP & SQL (${activeProjectFiles.length})`}
+                  </span>
+                  <span className="text-[10px]">{isLaravel ? 'PHP 8.2+ • Laravel 11' : 'PHP 7.4 / 8.0+'}</span>
                 </div>
-                {PHP_PROJECT_FILES.map((file) => {
+                {activeProjectFiles.map((file) => {
                   const isSelected = selectedFile?.path === file.path;
                   return (
                     <button
@@ -535,26 +599,43 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
               </div>
             )}
 
-            {/* Quick XAMPP Guide Card */}
+            {/* Quick Setup Guide Card */}
             <div className="mt-2 p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 space-y-1.5">
               <div className="font-bold flex items-center gap-1.5">
                 <Server className="w-3.5 h-3.5 text-amber-600" />
-                <span>Langkah Cepat XAMPP:</span>
+                <span>{isLaravel ? 'Langkah Cepat Laravel 11:' : 'Langkah Cepat XAMPP:'}</span>
               </div>
-              <ol className="list-decimal list-inside space-y-0.5 text-[10px] text-amber-800 dark:text-amber-300">
-                <li>
-                  Ekstrak ZIP ke <code>htdocs/smk-yapek-gombong</code>
-                </li>
-                <li>
-                  Import <code>database.sql</code> di phpMyAdmin
-                </li>
-                <li>
-                  Logo &amp; ikon sudah siap di <code>assets/</code>, file upload di <code>uploads/</code> (lengkap <code>.htaccess</code> &amp; <code>MANIFEST_MEDIA.json</code>)
-                </li>
-                <li>
-                  Buka <code>http://localhost/smk-yapek-gombong</code>
-                </li>
-              </ol>
+              {isLaravel ? (
+                <ol className="list-decimal list-inside space-y-0.5 text-[10px] text-amber-800 dark:text-amber-300">
+                  <li>
+                    Ekstrak ZIP lalu jalankan <code>composer install</code>
+                  </li>
+                  <li>
+                    Salin <code>.env.example</code> ke <code>.env</code>, atur DB &amp; jalankan <code>php artisan key:generate</code>
+                  </li>
+                  <li>
+                    Jalankan <code>php artisan migrate --seed</code> &amp; <code>php artisan storage:link</code>
+                  </li>
+                  <li>
+                    Jalankan <code>php artisan serve</code> lalu buka <code>http://localhost:8000</code>
+                  </li>
+                </ol>
+              ) : (
+                <ol className="list-decimal list-inside space-y-0.5 text-[10px] text-amber-800 dark:text-amber-300">
+                  <li>
+                    Ekstrak ZIP ke <code>htdocs/smk-yapek-gombong</code>
+                  </li>
+                  <li>
+                    Import <code>database.sql</code> di phpMyAdmin
+                  </li>
+                  <li>
+                    Logo &amp; ikon sudah siap di <code>assets/</code>, file upload di <code>uploads/</code> (lengkap <code>.htaccess</code> &amp; <code>MANIFEST_MEDIA.json</code>)
+                  </li>
+                  <li>
+                    Buka <code>http://localhost/smk-yapek-gombong</code>
+                  </li>
+                </ol>
+              )}
             </div>
           </div>
 
@@ -747,7 +828,8 @@ export const PhpSourceDownloadModal: React.FC<PhpSourceDownloadModalProps> = ({
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
             <span>
-              Total paket: <strong>{totalBundleCount} berkas</strong> ({PHP_PROJECT_FILES.length} PHP/SQL •{' '}
+              Total paket: <strong>{totalBundleCount} berkas</strong> ({activeProjectFiles.length}{' '}
+              {isLaravel ? 'Laravel 11' : 'PHP/SQL'} •{' '}
               {mediaSummary.logosAndIcons} logo/ikon • {mediaSummary.ornaments} ornamen •{' '}
               {mediaSummary.dataFiles} data/CSV • {mediaSummary.uploaded + mediaSummary.attachments} upload)
             </span>
